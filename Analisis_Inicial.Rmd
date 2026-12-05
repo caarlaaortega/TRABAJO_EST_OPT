@@ -1,0 +1,160 @@
+---
+title: "Analisis_Inicial"
+author: "Francisco Jiménez Jiménez, Sara Marquínez Díaz, Carla Ortega Fernández, Alejandra Vinjoy LLiso"
+date: "2026-12-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Análisis inicial
+
+Antes de elegir ningún modelo hay que saber qué estructura tienen las series. Carguemos en primer lugar los datos de las series y veamos estadísticos que puedan ser importantes sobre ellos.
+
+```{r}
+datos <- read.csv("stock_returns_train.csv")
+X <- as.matrix(datos[, paste0("X", 1:5)])
+
+# 1. Vista general
+summary(X)
+
+cat("\n\nDesviaciones típicas:\n")
+apply(X, 2, sd)
+```
+
+Los rendimientos diarios de los cinco activos están centrados prácticamente en cero: las medias van de −0,15 % (X3) a +0,15 % (X5) y son muy pequeñas frente a la dispersión diaria, por lo que no se distinguen claramente de cero. Media y mediana son parecidas y los extremos son casi simétricos, de modo que no hay indicios de asimetría fuerte. 
+
+La principal diferencia entre activos es la escala: X1, X2 y X5 tienen una desviación típica diaria cercana al 1 %, X3 ronda el 1,4 % y X4 alcanza el 5,2 %, con movimientos de hasta ±15 % en un día. Como el riesgo se mide con la varianza, X4 tiene una varianza muy superior a la de X1, X2 o X5. Esto condiciona la cartera: con una aversión al riesgo γ = 30, esperamos que X4 reciba poco peso salvo que su predicción de media sea muy fuerte. Además, esta desviación típica es la marginal de la serie, no la incertidumbre de la predicción a un día, que será menor una vez modelada la dependencia temporal.
+
+
+
+```{r}
+cat("La matriz de correlaciones es la siguiente:\n\n")
+cor(X)
+```
+
+La matriz de correlaciones muestra que los activos están relacionados de forma moderada y casi siempre positiva. La pareja más correlacionada es X1-X2 (0,69), que se mueven casi juntos y aportan poca diversificación entre sí. X4 mantiene correlaciones positivas con X3 (0,38), X5 (0,42) y X1 (0,36), de modo que su alta volatilidad no se compensa con el resto de la cartera. La única correlación negativa es la de X1 con X5 (−0,20), y X5 presenta además correlaciones bajas con X3 (0,11) y X2 (0,24), por lo que es el activo que más puede ayudar a reducir el riesgo combinado. En conjunto, las correlaciones moderadas dejan margen para diversificar, pero la covarianza completa (no solo las desviaciones típicas) será la que determine los pesos. Estas correlaciones son marginales, calculadas sobre los rendimientos sin modelar. La estructura de dependencia que debe usar el optimizador es la de los errores de predicción, que habrá que estimar con el modelo elegido.
+
+
+```{r, fig.height=6.5, fig.width=10}
+# Graficamos las series
+par(mfrow = c(3, 2), mar = c(2, 4, 1, 1))
+for (i in 1:5) plot.ts(X[, i], ylab = colnames(X)[i])
+```
+
+
+Las cinco series fluctúan alrededor de cero, sin tendencia ni estacionalidad aparentes ni valores atípicos aislados, por lo que podríamos tratarlas como aproximadamente estacionarias, facilitando así su estudio. 
+
+X1 y X2 presentan rachas persistentes y se mueven de forma muy parecida (por ejemplo, el pico en torno al periodo 250 y el valle cerca del 130), de acuerdo con su alta correlación. X5 oscila con ondas más cortas alrededor de un nivel ligeramente positivo. X3 alterna tramos de oscilación rápida, en dientes de sierra, con tramos más suaves, lo que sugiere una dependencia que no se limita al retardo 1 y que podría cambiar con el tiempo. X4 tiene una amplitud mucho mayor que el resto y muestra una racha de movimientos más grandes hacia el final de la muestra (periodos ≈ 320–370).
+
+
+```{r}
+par(mfrow = c(1, 2))
+for (i in 1:5) {
+  acf(X[, i],  main = paste("ACF",  colnames(X)[i]))
+  pacf(X[, i], main = paste("PACF", colnames(X)[i]))
+}
+```
+
+El análisis de la ACF y la PACF muestra que los cinco activos tienen dependencia en la media. En X1, X2, X4 y X5 la PACF presenta una única barra clara en el retardo 1 (≈ 0,53, 0,60, 0,33 y 0,42 respectivamente) mientras que la ACF decae de forma gradual, lo que apunta a procesos autorregresivos de orden 1. La persistencia es mayor en X2 y X1 y menor en X4. X3 es distinto: su retardo 1 es débil (≈ 0,14) y su dependencia se concentra en el retardo 2 (≈ 0,56 en la PACF), con un pico también en el retardo 4 de la ACF, lo que sugiere un AR(2) y es coherente con el patrón en zigzag observado en su serie temporal. Las barras aisladas en retardos altos quedan dentro de lo esperable por azar con 25 retardos y no se consideran relevantes. 
+
+En conjunto, esto indica que la media condicional no es constante y que un modelo autorregresivo, de orden 1 o 2 según el activo, es un buen punto de partida para predecir el rendimiento del día siguiente.
+
+
+```{r}
+for (i in 1:5) print(Box.test(X[, i], lag = 10, type = "Ljung-Box"))
+```
+
+El contraste de Ljung–Box con 10 retardos rechaza claramente la hipótesis de ausencia de autocorrelación en los cinco activos (p-valores inferiores a 10⁻⁷). El estadístico es mayor en X2 (Q ≈ 277), seguido de X3 (≈ 175), X1 (≈ 174) y X5 (≈ 92), y menor en X4 (≈ 52), en línea con lo observado en la ACF: X2 mantiene correlaciones significativas durante más retardos, mientras que la dependencia de X4 se limita a los primeros. 
+
+Esto confirma que los rendimientos diarios no son ruido blanco y que su media condicional puede predecirse a partir del pasado, lo que justifica usar modelos autorregresivos en lugar de la media histórica como predicción. Este contraste se repetirá sobre los residuos del modelo final (donde esperamos no rechazar la hipótesis nula).
+
+
+Estudieos ahora la dependencia en la varianza mediante la ACF de los cuadrados:
+
+```{r, fig.height=6.5}
+# par(mfrow = c(3, 2))
+for (i in 1:5) acf(X[, i]^2, main = paste("ACF cuadrados", colnames(X)[i]))
+```
+
+La ACF de los rendimientos al cuadrado muestra autocorrelación significativa en los primeros retardos de X1 a X4 (con valores de hasta ≈ 0,5 en X3) y casi ninguna en X5, lo que, a primera vista, sugiere que la volatilidad podría agruparse en rachas. X4 es el activo con la dependencia más persistente, con barras significativas hasta el retardo 6. Sin embargo, esta lectura es provisional: una parte de la autocorrelación de los cuadrados es una consecuencia mecánica de la dependencia en la media ya detectada (la autocorrelación de los cuadrados hereda aproximadamente el cuadrado de la de la serie), por lo que es necesario repetir el análisis sobre los residuos del modelo de la media antes de sacar nuestras conclusiones. Esta comprobación determinará si basta con una matriz de covarianzas constante o si conviene modelar una covarianza que cambie con el tiempo.
+
+
+Veamos ahora la relación entre activos mediante la correlación cruzada con retardo 1:
+
+```{r}
+n <- nrow(X)
+round(cor(X[2:n, ], X[1:(n - 1), ]), 2)   # fila i = hoy del activo i, columna j = ayer del activo j
+```
+
+La matriz de correlaciones cruzadas con un retardo de un día muestra que la diagonal domina: la persistencia propia es de ≈ 0,53 en X1, 0,61 en X2, 0,33 en X4 y 0,42 en X5, y es débil en X3 (0,14), cuya dependencia se concentra en el retardo 2. Aparecen también correlaciones moderadas entre activos, en especial entre X1 y X2 (≈ 0,4 en ambos sentidos) y de X4 hacia X1 y X5 (≈ 0,2). Sin embargo, estas correlaciones son en gran medida consecuencia de la combinación de la persistencia de cada serie con su correlación contemporánea: por ejemplo, 0,53 × 0,69 ≈ 0,37 para el cruce X2 → X1, muy cercano al 0,40 observado. 
+
+Por tanto, esta tabla no basta para concluir que el pasado de un activo mejora la predicción de otro.
+
+## Modelar
+
+El análisis exploratorio ha mostrado que los rendimientos diarios no se comportan como ruido blanco: los cinco activos presentan autocorrelación significativa, por lo que su media condicional puede predecirse a partir del pasado. En esta sección pasamos de describir las series a modelarlas. El objetivo es construir la predicción de la media del día siguiente, que es la primera de las dos piezas que necesita la función getPred (la otra es la matriz de covarianzas).
+
+Partimos de modelos autorregresivos AR(p) para cada activo, con los órdenes que sugieren las gráficas de la PACF de la sección anterior (orden 1 en X1, X2, X4 y X5, y orden 2 en X3). Contrastaremos esa elección visual con criterios de información (AIC y BIC) comparando varios órdenes. A continuación diagnosticaremos los residuos: comprobaremos con el test de Ljung–Box si el modelo ha eliminado la dependencia lineal y, aplicándolo a los residuos al cuadrado, si queda dependencia en la varianza, algo que hemos dejado pendiente en la sección anterior. Por último, validaremos los candidatos con datos no usados en el ajuste, tomando como referencia a superar la media histórica.
+
+```{r}
+for (i in 1:5) {
+  aic <- sapply(0:4, function(p) AIC(arima(X[, i], order = c(p, 0, 0), method = "ML")))
+  cat(colnames(X)[i], "-> AIC p = 0..4:", round(aic, 1), "\n")
+}
+
+cat("\n")
+
+for (i in 1:5) {
+  bic <- sapply(0:4, function(p) BIC(arima(X[, i], order = c(p, 0, 0), method = "ML")))
+  cat(colnames(X)[i], "-> BIC p = 0..4:", round(bic, 1), "\n")
+}
+
+
+tabla <- sapply(1:5, function(i) {
+  fits <- lapply(0:4, function(p) arima(X[, i], order = c(p, 0, 0), method = "ML"))
+  c(AIC = which.min(sapply(fits, AIC)) - 1,
+    BIC = which.min(sapply(fits, BIC)) - 1)
+})
+
+cat("\n\nTabla con los órdenes elegidos según serie y criterio:\n")
+colnames(tabla) <- colnames(X)
+tabla   # orden p elegido por cada criterio
+```
+
+Los criterios de información AIC y BIC coinciden en el orden elegido para los cinco activos. En X1, X2, X4 y X5 seleccionan un AR(1), con mejoras muy claras frente al modelo sin dependencia y sin ganancia al añadir retardos; el BIC, más exigente con el número de parámetros, penaliza de forma sistemática los órdenes superiores. En X3 la mejora al pasar de p = 1 a p = 2 es drástica, lo que confirma la dependencia en el retardo 2 observada en su ACF y PACF. Entre AR(2) y AR(3), el AIC favorece ligeramente al segundo (4 puntos) mientras que el BIC los considera equivalentes (0,1 puntos), de modo que los datos no distinguen entre ambos, pudiendo usarse cualquiera de los dos (AR(3) mejor).
+
+
+El siguiente paso es diagnosticar los residuos de los modelos elegidos. El AIC y el BIC dicen qué orden ajusta mejor comparado con otros órdenes, pero no aseguran que el modelo elegido sea bueno en absoluto. Veámoslo:
+
+```{r}
+# Órdenes elegidos (X3 con AR(2) y con AR(3) para compararlos)
+ordenes <- list(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
+datos_i <- c(X1 = 1, X2 = 2, X3 = 3, X3b = 3, X4 = 4, X5 = 5)
+
+res <- lapply(names(ordenes), function(nm) {
+  p <- ordenes[[nm]]
+  x <- X[, datos_i[nm]]
+  e <- residuals(arima(x, order = c(p, 0, 0), method = "ML"))
+  lb  <- Box.test(e,   lag = 10, type = "Ljung-Box", fitdf = p)$p.value
+  lb2 <- Box.test(e^2, lag = 10, type = "Ljung-Box")$p.value
+  c(p = p, p_valor_residuos = lb, p_valor_cuadrados = lb2)
+})
+tabla <- do.call(rbind, res); rownames(tabla) <- names(ordenes)
+round(tabla, 4)
+
+
+
+ordenes <- c(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+for (nm in names(ordenes)) {
+  col <- sub("b$", "", nm)                      # "X3b" -> "X3"
+  e <- residuals(arima(X[, col], order = c(ordenes[[nm]], 0, 0), method = "ML"))
+  acf(e,   main = paste("ACF residuos", nm))
+  acf(e^2, main = paste("ACF cuadrados res.", nm))
+}
+```
+
