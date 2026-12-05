@@ -9,6 +9,8 @@ output: html_document
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
+## Análisis inicial
+
 Antes de elegir ningún modelo hay que saber qué estructura tienen las series. Carguemos en primer lugar los datos de las series y veamos estadísticos que puedan ser importantes sobre ellos.
 
 ```{r}
@@ -90,4 +92,69 @@ round(cor(X[2:n, ], X[1:(n - 1), ]), 2)   # fila i = hoy del activo i, columna j
 La matriz de correlaciones cruzadas con un retardo de un día muestra que la diagonal domina: la persistencia propia es de ≈ 0,53 en X1, 0,61 en X2, 0,33 en X4 y 0,42 en X5, y es débil en X3 (0,14), cuya dependencia se concentra en el retardo 2. Aparecen también correlaciones moderadas entre activos, en especial entre X1 y X2 (≈ 0,4 en ambos sentidos) y de X4 hacia X1 y X5 (≈ 0,2). Sin embargo, estas correlaciones son en gran medida consecuencia de la combinación de la persistencia de cada serie con su correlación contemporánea: por ejemplo, 0,53 × 0,69 ≈ 0,37 para el cruce X2 → X1, muy cercano al 0,40 observado. 
 
 Por tanto, esta tabla no basta para concluir que el pasado de un activo mejora la predicción de otro.
+
+## Modelar
+
+El análisis exploratorio ha mostrado que los rendimientos diarios no se comportan como ruido blanco: los cinco activos presentan autocorrelación significativa, por lo que su media condicional puede predecirse a partir del pasado. En esta sección pasamos de describir las series a modelarlas. El objetivo es construir la predicción de la media del día siguiente, que es la primera de las dos piezas que necesita la función getPred (la otra es la matriz de covarianzas).
+
+Partimos de modelos autorregresivos AR(p) para cada activo, con los órdenes que sugieren las gráficas de la PACF de la sección anterior (orden 1 en X1, X2, X4 y X5, y orden 2 en X3). Contrastaremos esa elección visual con criterios de información (AIC y BIC) comparando varios órdenes. A continuación diagnosticaremos los residuos: comprobaremos con el test de Ljung–Box si el modelo ha eliminado la dependencia lineal y, aplicándolo a los residuos al cuadrado, si queda dependencia en la varianza, algo que hemos dejado pendiente en la sección anterior. Por último, validaremos los candidatos con datos no usados en el ajuste, tomando como referencia a superar la media histórica.
+
+```{r}
+for (i in 1:5) {
+  aic <- sapply(0:4, function(p) AIC(arima(X[, i], order = c(p, 0, 0), method = "ML")))
+  cat(colnames(X)[i], "-> AIC p = 0..4:", round(aic, 1), "\n")
+}
+
+cat("\n")
+
+for (i in 1:5) {
+  bic <- sapply(0:4, function(p) BIC(arima(X[, i], order = c(p, 0, 0), method = "ML")))
+  cat(colnames(X)[i], "-> BIC p = 0..4:", round(bic, 1), "\n")
+}
+
+
+tabla <- sapply(1:5, function(i) {
+  fits <- lapply(0:4, function(p) arima(X[, i], order = c(p, 0, 0), method = "ML"))
+  c(AIC = which.min(sapply(fits, AIC)) - 1,
+    BIC = which.min(sapply(fits, BIC)) - 1)
+})
+
+cat("\n\nTabla con los órdenes elegidos según serie y criterio:\n")
+colnames(tabla) <- colnames(X)
+tabla   # orden p elegido por cada criterio
+```
+
+Los criterios de información AIC y BIC coinciden en el orden elegido para los cinco activos. En X1, X2, X4 y X5 seleccionan un AR(1), con mejoras muy claras frente al modelo sin dependencia y sin ganancia al añadir retardos; el BIC, más exigente con el número de parámetros, penaliza de forma sistemática los órdenes superiores. En X3 la mejora al pasar de p = 1 a p = 2 es drástica, lo que confirma la dependencia en el retardo 2 observada en su ACF y PACF. Entre AR(2) y AR(3), el AIC favorece ligeramente al segundo (4 puntos) mientras que el BIC los considera equivalentes (0,1 puntos), de modo que los datos no distinguen entre ambos, pudiendo usarse cualquiera de los dos (AR(3) mejor).
+
+
+El siguiente paso es diagnosticar los residuos de los modelos elegidos. El AIC y el BIC dicen qué orden ajusta mejor comparado con otros órdenes, pero no aseguran que el modelo elegido sea bueno en absoluto. Veámoslo:
+
+```{r}
+# Órdenes elegidos (X3 con AR(2) y con AR(3) para compararlos)
+ordenes <- list(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
+datos_i <- c(X1 = 1, X2 = 2, X3 = 3, X3b = 3, X4 = 4, X5 = 5)
+
+res <- lapply(names(ordenes), function(nm) {
+  p <- ordenes[[nm]]
+  x <- X[, datos_i[nm]]
+  e <- residuals(arima(x, order = c(p, 0, 0), method = "ML"))
+  lb  <- Box.test(e,   lag = 10, type = "Ljung-Box", fitdf = p)$p.value
+  lb2 <- Box.test(e^2, lag = 10, type = "Ljung-Box")$p.value
+  c(p = p, p_valor_residuos = lb, p_valor_cuadrados = lb2)
+})
+tabla <- do.call(rbind, res); rownames(tabla) <- names(ordenes)
+round(tabla, 4)
+
+
+
+ordenes <- c(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+for (nm in names(ordenes)) {
+  col <- sub("b$", "", nm)                      # "X3b" -> "X3"
+  e <- residuals(arima(X[, col], order = c(ordenes[[nm]], 0, 0), method = "ML"))
+  acf(e,   main = paste("ACF residuos", nm))
+  acf(e^2, main = paste("ACF cuadrados res.", nm))
+}
+```
 
