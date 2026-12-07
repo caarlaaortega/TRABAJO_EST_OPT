@@ -258,7 +258,7 @@ for (i in 1:5) {
          col = c('blue3', 'red4', 'grey'), lwd = c(2, 2, 10), bty = 'n', cex = 0.8)
 }
 ```
-Las predicciones no deben evaluarse únicamente a través de sus medias estimadas. La matriz de covarianzas predicha proporciona información sobre la incertidumbre asociada a cada activo. Por ello, además de representar la evolución temporal de las medias predichas y los valores reales observados, se muestran bandas de confianza aproximadas construidas como μ^±2σ^\hat{\mu} \pm 2\hat{\sigma}μ^​±2σ^. Estas bandas permiten analizar si los valores observados son compatibles con la distribución predictiva estimada y evaluar no solo la precisión de las medias, sino también la calidad de la estimación del riesgo.
+Las predicciones no deben evaluarse únicamente a través de sus medias estimadas. La matriz de covarianzas predicha proporciona información sobre la incertidumbre asociada a cada activo. Por ello, además de representar la evolución temporal de las medias predichas y los valores reales observados, se muestran bandas de confianza aproximadas construidas como $\hat \mu \pm 2\sigma$. Estas bandas permiten analizar si los valores observados son compatibles con la distribución predictiva estimada y evaluar no solo la precisión de las medias, sino también la calidad de la estimación del riesgo.
 
 Los errores cuadráticos medios obtenidos para los activos X1, X2, X3, X4 y X5 son 0.0088, 0.0074, 0.0111, 0.0549 y 0.0095, respectivamente. En general, estos valores indican una capacidad predictiva razonable de los modelos AR ajustados, especialmente para los activos X1, X2, X3 y X5, cuyos errores son relativamente reducidos.
 
@@ -270,4 +270,54 @@ Observando las bandas generadas a partir de la media y la varianza predichas, se
 
 En conjunto, los resultados permiten considerar estas predicciones como una aproximación válida para la Fase 1 del proyecto. Aunque existe margen de mejora, especialmente para el activo X4, los modelos ajustados proporcionan estimaciones coherentes de la media y de la variabilidad de los retornos, suministrando la información necesaria para abordar posteriormente el problema de optimización de carteras.
 
+#### Estudio de la serie del activo X4 
+Como se ha comentado anteriormente, el mayor RMSE lo presenta el modelo ajustado al activo X4 en comparación con el resto. Por esta razón, se va a aplicar la función ``auto.arima()`` a dicho activo para determinar cuál sería el ajuste del modelo ARIMA más adecuado en su caso - aunque ya se haya verificado previamente mediante el cálculo de las ACF, PACF, AIC por orden y los test sobre los residuos que el modelo ARIMA(1, 0, 0) parece ser el más adecuado. 
+
+```{r}
+# Construimos un dataframe para guardar los ordenes (p, d, q) de cada ajuste:
+ordenes <- data.frame(p = integer(),d = integer(),q = integer())
+
+for(i in 1:120){
+  # Construimos la serie actual (el entrenamiento + los días que hayan pasado):
+  serie_actual <- c(X_train[,4], X_test[1:(i-1),4])
+  # Ajustamos el modelo automáticamente:
+  fit <- auto.arima(serie_actual, seasonal = FALSE, stepwise = FALSE, 
+                    approximation = FALSE)
+  # Guardamos el orden del modelo ajustado:
+  ord <- arimaorder(fit)
+  ordenes <- rbind(ordenes, data.frame(p = ord["p"],d = ord["d"],q = ord["q"]))
+}
+# Representamos la frecuencia de aparición de cada modelo (con sus órdenes):
+table(paste0("ARIMA(",ordenes$p, ",",ordenes$d, ",",ordenes$q, ")"))
+```
+A la vista de los resultados, para los 120 días, se han ajustado 8 modelos ARIMA distintos. Los más frecuentes son: ARIMA(1,1,1) 38 veces, ARIMA(2, 0, 3) 30 veces, ARIMA(1, 0, 0) 23 veces (es el original que habíamos ajustado antes para toda la serie), ARIMA(0,1,3) 17 veces. Teniendo en cuenta estos 4 modelos más frecuentes, se tomarán como base y se calculará el error cuadrático medio de la predicción de estos frente al valor del retorno del activo real (test), para determinar si existe alguno de estos 4 modelos que tiene un menor RMSE. 
+
+```{r}
+# Construimos una rejilla de los 4 modelos a considerar: 
+modelos <- list(c(1,1,1), c(2,0,3), c(1,0,0), c(0,1,3))
+
+resultados <- data.frame()
+
+for(m in modelos){
+  p <- m[1]
+  d <- m[2]
+  q <- m[3]
+
+  preds <- numeric(length(X_test[,4]))
+
+  for(t in seq_along(X_test[,4])){
+    serie_actual <- c(X_train[,4], X_test[1:(t-1),4])
+    fit <- arima(serie_actual,order = c(p,d,q))
+    preds[t] <- forecast(fit, h = 1)$mean
+  }
+
+  rmse <- sqrt(mean((X_test[,4] - preds)^2))
+
+  resultados <- rbind(resultados,data.frame(
+      Modelo = paste0("ARIMA(",p,",",d,",",q,")"),RMSE = rmse))
+}
+
+resultados[order(resultados$RMSE), ]
+```
+El modelo ARIMA(0,1,3) obtuvo el menor error (RMSE = 0.05469), por lo que fue seleccionado como la mejor alternativa desde el punto de vista predictivo. No obstante, las diferencias respecto a ARIMA(1,0,0) y ARIMA(1,1,1) son muy reducidas, lo que indica que varios modelos proporcionan un ajuste comparable. Teniendo en cuenta que también se ha realizado un diagnóstico sobre los residuos, se ha analizado la ACF/PACF y se ha identificado que el AR(1) es el que menor AIC presentaba en los pasos anteriores, se tomará el modelo AR(1, 0, 0) para modelar los retornos del activo X4. 
 
