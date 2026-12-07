@@ -50,8 +50,8 @@ Las cinco series fluctúan alrededor de cero, sin tendencia ni estacionalidad ap
 X1 y X2 presentan rachas persistentes y se mueven de forma muy parecida (por ejemplo, el pico en torno al periodo 250 y el valle cerca del 130), de acuerdo con su alta correlación. X5 oscila con ondas más cortas alrededor de un nivel ligeramente positivo. X3 alterna tramos de oscilación rápida, en dientes de sierra, con tramos más suaves, lo que sugiere una dependencia que no se limita al retardo 1 y que podría cambiar con el tiempo. X4 tiene una amplitud mucho mayor que el resto y muestra una racha de movimientos más grandes hacia el final de la muestra (periodos ≈ 320–370).
 
 
-```{r}
-par(mfrow = c(1, 2))
+```{r, fig.height=20, fig.width = 10}
+layout(matrix(1:10,nrow = 5,  ncol = 2, byrow = TRUE))
 for (i in 1:5) {
   acf(X[, i],  main = paste("ACF",  colnames(X)[i]))
   pacf(X[, i], main = paste("PACF", colnames(X)[i]))
@@ -72,14 +72,14 @@ El contraste de Ljung–Box con 10 retardos rechaza claramente la hipótesis de 
 Esto confirma que los rendimientos diarios no son ruido blanco y que su media condicional puede predecirse a partir del pasado, lo que justifica usar modelos autorregresivos en lugar de la media histórica como predicción. Este contraste se repetirá sobre los residuos del modelo final (donde esperamos no rechazar la hipótesis nula).
 
 
-Estudieos ahora la dependencia en la varianza mediante la ACF de los cuadrados:
+Estudiemos ahora la dependencia en la varianza mediante la ACF de los cuadrados:
 
-```{r, fig.height=6.5}
-# par(mfrow = c(3, 2))
+```{r, fig.height=10, f.width = 5}
+par(mfrow = c(3, 2))
 for (i in 1:5) acf(X[, i]^2, main = paste("ACF cuadrados", colnames(X)[i]))
 ```
 
-La ACF de los rendimientos al cuadrado muestra autocorrelación significativa en los primeros retardos de X1 a X4 (con valores de hasta ≈ 0,5 en X3) y casi ninguna en X5, lo que, a primera vista, sugiere que la volatilidad podría agruparse en rachas. X4 es el activo con la dependencia más persistente, con barras significativas hasta el retardo 6. Sin embargo, esta lectura es provisional: una parte de la autocorrelación de los cuadrados es una consecuencia mecánica de la dependencia en la media ya detectada (la autocorrelación de los cuadrados hereda aproximadamente el cuadrado de la de la serie), por lo que es necesario repetir el análisis sobre los residuos del modelo de la media antes de sacar nuestras conclusiones. Esta comprobación determinará si basta con una matriz de covarianzas constante o si conviene modelar una covarianza que cambie con el tiempo.
+La ACF de los rendimientos al cuadrado muestra autocorrelación significativa en los primeros retardos de X1 a X4 (con valores de hasta ≈ 0,5 en X3) y casi ninguna en X5, lo que, a primera vista, sugiere que la volatilidad podría agruparse en rachas. X4 es el activo con la dependencia más persistente, con barras significativas hasta el retardo 6. Sin embargo, esta lectura es provisional: una parte de la autocorrelación de los cuadrados es una consecuencia mecánica de la dependencia en la media ya detectada (la autocorrelación de los cuadrados hereda aproximadamente el cuadrado de la serie), por lo que es necesario repetir el análisis sobre los residuos del modelo de la media antes de sacar nuestras conclusiones. Esta comprobación determinará si basta con una matriz de covarianzas constante o si conviene modelar una covarianza que cambie con el tiempo.
 
 
 Veamos ahora la relación entre activos mediante la correlación cruzada con retardo 1:
@@ -129,7 +129,7 @@ Los criterios de información AIC y BIC coinciden en el orden elegido para los c
 
 El siguiente paso es diagnosticar los residuos de los modelos elegidos. El AIC y el BIC dicen qué orden ajusta mejor comparado con otros órdenes, pero no aseguran que el modelo elegido sea bueno en absoluto. Veámoslo:
 
-```{r}
+```{r, fig.height=10, fig.width = 5}
 # Órdenes elegidos (X3 con AR(2) y con AR(3) para compararlos)
 ordenes <- list(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
 datos_i <- c(X1 = 1, X2 = 2, X3 = 3, X3b = 3, X4 = 4, X5 = 5)
@@ -149,7 +149,7 @@ round(tabla, 4)
 
 ordenes <- c(X1 = 1, X2 = 1, X3 = 2, X3b = 3, X4 = 1, X5 = 1)
 
-par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+layout(matrix(1:12, nrow = 6, ncol = 2, byrow = TRUE))
 for (nm in names(ordenes)) {
   col <- sub("b$", "", nm)                      # "X3b" -> "X3"
   e <- residuals(arima(X[, col], order = c(ordenes[[nm]], 0, 0), method = "ML"))
