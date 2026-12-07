@@ -1,8 +1,11 @@
 ---
 title: "Analisis_Inicial"
-author: "Francisco Jiménez Jiménez, Sara Marquínez Díaz, Carla Ortega Fernández, Alejandra Vinjoy LLiso"
+author: Francisco Jiménez Jiménez, Sara Marquínez Díaz, Carla Ortega Fernández, Alejandra
+  Vinjoy LLiso
 date: "2026-12-05"
-output: html_document
+output:
+  html_document: default
+  pdf_document: default
 ---
 
 ```{r setup, include=FALSE}
@@ -49,6 +52,26 @@ Las cinco series fluctúan alrededor de cero, sin tendencia ni estacionalidad ap
 
 X1 y X2 presentan rachas persistentes y se mueven de forma muy parecida (por ejemplo, el pico en torno al periodo 250 y el valle cerca del 130), de acuerdo con su alta correlación. X5 oscila con ondas más cortas alrededor de un nivel ligeramente positivo. X3 alterna tramos de oscilación rápida, en dientes de sierra, con tramos más suaves, lo que sugiere una dependencia que no se limita al retardo 1 y que podría cambiar con el tiempo. X4 tiene una amplitud mucho mayor que el resto y muestra una racha de movimientos más grandes hacia el final de la muestra (periodos ≈ 320–370).
 
+Para verificar la estacionariedad, aplicaremos los test ADF y KPSS: 
+
+```{r}
+library(tseries)
+
+for (i in 1:5) {
+  adf_res <- adf.test(X[,i])
+  cat(colnames(X)[i], "-> p-valor ADF:", adf_res$p.value, "\n")
+}
+
+cat("\n")
+
+for (i in 1:5) {
+  kpss_res <- kpss.test(X[,i])
+  cat(colnames(X)[i], "-> p-valor KPSS:", kpss_res$p.value, "\n")
+}
+
+```
+
+Para interpretar los test efectuados debemos recordar que, en el ADF, un p-valor inferior a 0.05 implica rechazar la hipótesis nula de no estacionariedad, mientras que en el KPSS un p-valor inferior a 0.05 implica rechazar la hipótesis nula de estacionariedad. En nuestro caso, para X1 y X2 ambos contrastes son consistentes entre sí: el ADF rechaza la no estacionariedad y el KPSS no rechaza la estacionariedad, por lo que existe evidencia de que estas series pueden considerarse estacionarias. En cambio, para X3, X4 y X5 los resultados son contradictorios. El ADF indica estacionariedad al rechazar la hipótesis nula de raíz unitaria (p < 0.05), mientras que el KPSS rechaza la hipótesis nula de estacionariedad (p < 0.05). Esta discrepancia sugiere que estas series se encuentran en una situación límite o presentan algún comportamiento que dificulta una conclusión clara, como tendencias débiles, cambios estructurales o dependencias temporales complejas. En consecuencia, conviene complementar el análisis mediante la inspección visual de las series, sus ACF/PACF y considerar posibles transformaciones o diferenciaciones antes de ajustar modelos ARIMA.
 
 ```{r, fig.height=20, fig.width = 10}
 layout(matrix(1:10,nrow = 5,  ncol = 2, byrow = TRUE))
@@ -157,4 +180,18 @@ for (nm in names(ordenes)) {
   acf(e^2, main = paste("ACF cuadrados res.", nm))
 }
 ```
+A la vista de los resultados del diagnóstico de los residuos, tenemos que si Ljung-Box no rechaza la hipótesis nula (p-valor > 0.05), no aparecen patrones claros en el ACF de los residuos y los residuos están centrados en 0, podríamos pasar directamente a modelar y validar para los modelos seleccionados. 
+
+En este caso, atendiendo al p-valor de los residuos, en todos ellos no se rechaza $H_0$, a excepción del AR(2) para X3, y el AR(1) para los residuos al cuadrado de X4 - donde en el ACF se observan picos ligeramente significativos en los retardos 3, 5 y 6. En X1, X2, X3b y X5 podemos afirmar que no existe evidencia estadística de autocorrelación residual, por lo que el modelo parece haber capturado adecuadamente la estructura temporal de la serie. 
+
+Los modelos seleccionados presentan un comportamiento satisfactorio en el diagnóstico residual. Los contrastes de Ljung-Box aplicados a los residuos no muestran evidencia significativa de autocorrelación en la mayoría de las series y las funciones de autocorrelación residual no presentan patrones sistemáticos. Únicamente se observa cierta dependencia en los residuos al cuadrado del modelo AR(1) ajustado a X4, lo que podría sugerir heterocedasticidad condicional. Sin embargo, dado que la dependencia lineal parece adecuadamente capturada y el objetivo principal del proyecto es la predicción fuera de muestra, se decide continuar con los modelos AR seleccionados y evaluar su capacidad predictiva mediante validación temporal. La posible incorporación de componentes MA o modelos GARCH se deja como línea de mejora posterior.
+
+```{r}
+library(forecast)
+X_train <- X[1:258,]
+X_test <- X[-(1:258),]
+
+
+```
+
 
