@@ -186,12 +186,88 @@ En este caso, atendiendo al p-valor de los residuos, en todos ellos no se rechaz
 
 Los modelos seleccionados presentan un comportamiento satisfactorio en el diagnóstico residual. Los contrastes de Ljung-Box aplicados a los residuos no muestran evidencia significativa de autocorrelación en la mayoría de las series y las funciones de autocorrelación residual no presentan patrones sistemáticos. Únicamente se observa cierta dependencia en los residuos al cuadrado del modelo AR(1) ajustado a X4, lo que podría sugerir heterocedasticidad condicional. Sin embargo, dado que la dependencia lineal parece adecuadamente capturada y el objetivo principal del proyecto es la predicción fuera de muestra, se decide continuar con los modelos AR seleccionados y evaluar su capacidad predictiva mediante validación temporal. La posible incorporación de componentes MA o modelos GARCH se deja como línea de mejora posterior.
 
-```{r}
+```{r, fig.height=5, fig.width=10}
 library(forecast)
+
+# División en train y test:
 X_train <- X[1:258,]
 X_test <- X[-(1:258),]
 
+# Órdenes elegidos finalmente AR: 
+ordenes <- c(1, 1, 3, 1, 1)
 
+# Almacenamiento de predicciones:
+pred_medias <- matrix(NA, nrow = nrow(X_test), ncol = 5)
+colnames(pred_medias) <- colnames(X)
+# Almacenamiento de errores: 
+error <- matrix(NA, nrow = nrow(X_test), ncol = 5)
+colnames(error) <- colnames(X)
+# Matriz de covarianza predicha: 
+pred_sigma <- vector('list', nrow(X_test))
+
+for (t in 1:nrow(X_test)) {
+  # Datos disponibles hasta ese instante: 
+  datos_disponibles <- rbind(X_train, X_test[1:(t-1), , drop = FALSE])
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[,j], order = c(ordenes[j],0,0), method = 'ML')
+    
+    # Predicción del día siguiente: 
+    pred <- predict(fit, n.ahead = 1)
+    mu_hat[j] <- pred$pred[1]
+    
+    # Residuos del ajuste:
+    residuos[,j] <- residuals(fit)
+  }
+  
+  # Vector de medias previsto: 
+  pred_medias[t, ] <- mu_hat
+  
+  # Matriz de covarianzas estimada: 
+  pred_sigma[[t]] <- cov(residuos, use = 'complete.obs')
+  
+  # Error cuadrático de la predicción: 
+  error[t,] <- (mu_hat - X_test[t,])^2
+}
+
+# RMSE de cada activo
+rmse <- sqrt(colMeans(error))
+rmse
+
+# Representación gráfica del conjunto de test frente a las predicciones
+par(mfrow = c(2,3))
+for (i in 1:5) {
+  media_pred <- pred_medias[,i]
+  sd_pred <- sapply(pred_sigma, function(S) {sqrt(S[i,i])})
+  lim_sup <- media_pred + 2*sd_pred
+  lim_inf <- media_pred - 2*sd_pred
+  
+  rango_y <- range(X_test[,i], lim_sup, lim_inf)
+  
+  plot(X_test[,i], type = 'l', col = 'blue3', lwd = 2, ylim = rango_y, 
+       xlab = 'Día', ylab = 'Retorno', main = paste0('Activo X',i))
+  polygon(c(1:nrow(X_test), rev(1:nrow(X_test))),
+          c(lim_sup, rev(lim_inf)), col = rgb(0.8, 0.8, 0.8, 0.4), border = NA)
+  lines(media_pred, col = 'red4', lwd = 2)
+  lines(X_test[,i], col = 'blue3', lwd = 2)
+  
+  legend('bottomleft', legend = c('Real', 'Predicción', '+/- 2sd'),
+         col = c('blue3', 'red4', 'grey'), lwd = c(2, 2, 10), bty = 'n', cex = 0.8)
+}
 ```
+Las predicciones no deben evaluarse únicamente a través de sus medias estimadas. La matriz de covarianzas predicha proporciona información sobre la incertidumbre asociada a cada activo. Por ello, además de representar la evolución temporal de las medias predichas y los valores reales observados, se muestran bandas de confianza aproximadas construidas como μ^±2σ^\hat{\mu} \pm 2\hat{\sigma}μ^​±2σ^. Estas bandas permiten analizar si los valores observados son compatibles con la distribución predictiva estimada y evaluar no solo la precisión de las medias, sino también la calidad de la estimación del riesgo.
+
+Los errores cuadráticos medios obtenidos para los activos X1, X2, X3, X4 y X5 son 0.0088, 0.0074, 0.0111, 0.0549 y 0.0095, respectivamente. En general, estos valores indican una capacidad predictiva razonable de los modelos AR ajustados, especialmente para los activos X1, X2, X3 y X5, cuyos errores son relativamente reducidos.
+
+Además, la representación gráfica de las predicciones frente a los valores observados muestra que los modelos son capaces de capturar adecuadamente la evolución temporal de los retornos, siguiendo en gran medida la tendencia general de las series. Esto sugiere que la componente autoregresiva contiene información útil para anticipar el comportamiento futuro de los activos.
+
+No obstante, el activo X4 presenta un error cuadrático medio sensiblemente superior al resto, lo que indica una menor capacidad predictiva del modelo para esta serie. Este comportamiento puede deberse a una mayor volatilidad, a cambios estructurales en la dinámica temporal o a la existencia de patrones que no pueden ser capturados adecuadamente mediante un modelo AR de bajo orden.
+
+Observando las bandas generadas a partir de la media y la varianza predichas, se aprecia que no solo se modela el valor esperado de los retornos, sino también parte de su incertidumbre futura. Esta información resulta especialmente relevante para la segunda fase del proyecto, donde será necesario estimar tanto los retornos esperados como la matriz de covarianzas para construir carteras óptimas.
+
+En conjunto, los resultados permiten considerar estas predicciones como una aproximación válida para la Fase 1 del proyecto. Aunque existe margen de mejora, especialmente para el activo X4, los modelos ajustados proporcionan estimaciones coherentes de la media y de la variabilidad de los retornos, suministrando la información necesaria para abordar posteriormente el problema de optimización de carteras.
 
 
