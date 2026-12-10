@@ -172,8 +172,42 @@ utilidadU <- function(w, mu, Sigma) {
 #' Plantilla del optimizador de rentabilidad. Sustituid los pesos iguales por vuestra solución. Debe usar utilidadU.
 #' @param mu Vector de cinco medias previstas.
 #' @param Sigma Matriz de covarianzas prevista de 5 × 5.
-#' @return Vector de cinco pesos iguales, en el orden de mu.
+#' @return Vector de cinco pesos óptimos que suman 1, en el orden de mu.
 getAlphaU <- function(mu, Sigma) {
-  # Plantilla: el equipo debe reemplazar los pesos iguales por su optimizador.
-  rep(1 / length(mu), length(mu))
+  # Función objetivo (maximizar utilidadU = minimizar -utilidadU)
+  objective <- function(a) -utilidadU(a, mu, Sigma)
+  
+  # Restricción de igualdad: a1 + a2 + a3 + a4 + a5 = 1
+  Aeq <- matrix(c(1, 1, 1, 1, 1), nrow = 1, byrow = TRUE)
+  Beq <- 1
+  
+  # Restricciones de desigualdad (solnl solo admite "<=")
+  A <- matrix(
+    c(
+      # Restricciones 1-5: -a_i <= 0  (es decir, a_i >= 0)
+      -1,  0,  0,  0,  0,
+      0, -1,  0,  0,  0,
+      0,  0, -1,  0,  0,
+      0,  0,  0, -1,  0,
+      0,  0,  0,  0, -1,
+      # Restricciones 6-10: a_i <= 1
+      1,  0,  0,  0,  0,
+      0,  1,  0,  0,  0,
+      0,  0,  1,  0,  0,
+      0,  0,  0,  1,  0,
+      0,  0,  0,  0,  1
+    ),
+    nrow = 10,
+    byrow = TRUE
+  )
+  B <- c(0, 0, 0, 0, 0, 1, 1, 1, 1, 1)
+  
+  # Resolver (punto de partida: pesos iguales)
+  solution <- solnl(X = rep(0.2, 5), objfun = objective,
+                    A = A, B = B, Aeq = Aeq, Beq = Beq)
+  
+  # Pesos óptimos
+  # solnl devuelve una matriz columna; se limpian errores numéricos
+  alpha <- pmax(as.vector(solution$par), 0)
+  alpha / sum(alpha)
 }
