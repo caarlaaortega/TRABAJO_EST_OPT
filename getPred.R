@@ -1,6 +1,6 @@
 ## -----------------------------------------------------------------------------
 # Predicción de la media y covarianza del retorno de los activos a un día:
-getPred <- function(X_train, X_test_past){
+getPred <- function(X_train, X_test_past = NULL){
   # Objetivo: 
   # Obtener la predicción de la media y varianza del retorno de los 
   # activos del día siguiente
@@ -38,7 +38,7 @@ getPred <- function(X_train, X_test_past){
   pred_sigma <- cov(residuos[(nrow(residuos)-ventana+1):nrow(residuos), ],
                     use = "complete.obs")
 
-  return (list(mu_hat, pred_sigma))
+  return (list('mu_hat'=mu_hat, 'Sigma_hat'=pred_sigma))
 }
 
 

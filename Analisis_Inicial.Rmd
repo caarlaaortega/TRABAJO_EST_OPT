@@ -208,7 +208,7 @@ pred_sigma <- vector('list', nrow(X_test))
 
 for (t in 1:nrow(X_test)) {
   # Datos disponibles hasta ese instante: 
-  datos_disponibles <- rbind(X_train, X_test[1:(t-1), , drop = FALSE])
+  datos_disponibles <- rbind(X_train, X_test[seq_len(t - 1), , drop = FALSE])
   
   mu_hat <- numeric(5)
   residuos <- matrix(NA, nrow(datos_disponibles), ncol = 5)
@@ -280,7 +280,7 @@ ordenes <- data.frame(p = integer(),d = integer(),q = integer())
 
 for(i in 1:120){
   # Construimos la serie actual (el entrenamiento + los días que hayan pasado):
-  serie_actual <- c(X_train[,4], X_test[1:(i-1),4])
+  serie_actual <- c(X_train[,4], X_test[seq_len(i - 1),4])
   # Ajustamos el modelo automáticamente:
   fit <- auto.arima(serie_actual, seasonal = FALSE, stepwise = FALSE, 
                     approximation = FALSE)
