@@ -1268,3 +1268,207 @@ resultados_globales <- do.call(rbind, lapply(names(pruebas), function(nom) {
 
 print(resultados_globales)
 ```
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+set.seed(2026)
+
+# ==============================================================================
+# 1. SIMULADOR CON MOMENTOS CONDICIONALES VERDADEROS (mu_real, Sigma_real)
+# ==============================================================================
+train_df <- read.csv("stock_returns_train.csv")
+X_tr <- as.matrix(train_df[, c("X1", "X2", "X3", "X4", "X5")])
+
+# Ajustamos el proceso generador sobre X_tr para generar 120 días con verdad conocida
+ordenes <- c(1, 1, 3, 1, 1)
+modelos_ar <- lapply(1:5, function(j) arima(X_tr[, j], order = c(ordenes[j], 0, 0), method = "ML"))
+res_tr <- sapply(modelos_ar, residuals)
+R_real <- cor(res_tr)
+sds_base <- apply(res_tr, 2, sd)
+
+# Parámetros GARCH(1,1) reales en X4
+g4_fit <- garchFit(~ garch(1, 1), data = res_tr[, 4], trace = FALSE)
+coef_g <- coef(g4_fit)
+omega_r <- coef_g["omega"]
+alpha_r <- coef_g["alpha1"]
+beta_r  <- coef_g["beta1"]
+
+n_sim <- 120
+X_sim_test <- matrix(0, nrow = n_sim, ncol = 5)
+mu_reales    <- vector("list", n_sim)
+Sigma_reales <- vector("list", n_sim)
+
+hist_sim <- X_tr
+s2_4_t <- as.numeric(tail(g4_fit@h.t, 1))
+e4_prev <- tail(res_tr[, 4], 1)
+L_chol <- chol(R_real)
+
+for (t in 1:n_sim) {
+  # 1) Momentos condicionales verdaderos en t
+  mu_t <- numeric(5)
+  for (j in 1:5) {
+    cf <- coef(modelos_ar[[j]])
+    p  <- ordenes[j]
+    y_lags <- rev(tail(hist_sim[, j], p))
+    mu_t[j] <- cf["intercept"] + sum(cf[1:p] * y_lags)
+  }
+  
+  s2_4_t <- omega_r + alpha_r * (e4_prev^2) + beta_r * s2_4_t
+  sds_t  <- sds_base
+  sds_t[4] <- sqrt(s2_4_t)
+  Sigma_t <- diag(sds_t) %*% R_real %*% diag(sds_t)
+  
+  mu_reales[[t]]    <- mu_t
+  Sigma_reales[[t]] <- Sigma_t
+  
+  # 2) Generamos el rendimiento observado r_t ~ N(mu_t, Sigma_t)
+  z <- rnorm(5)
+  eps_t <- as.vector(t(L_chol) %*% z) * sds_t
+  r_t <- mu_t + eps_t
+  
+  X_sim_test[t, ] <- r_t
+  hist_sim <- rbind(hist_sim, r_t)
+  e4_prev <- eps_t[4]
+}
+
+# ==============================================================================
+# 2. FUNCIONES DEL EQUIPO Y BENCHMARKS (EASY / HARD)
+# ==============================================================================
+
+Umv <- function(alpha, mu_hat, Sigma_hat) {
+  sum(alpha * mu_hat) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / 2
+}
+
+Ulog <- function(alpha, mu_hat, Sigma_hat) {
+  a <- 1 + sum(alpha * mu_hat)
+  if (a <= 1e-6) return(-1e6 + 1e4 * a)
+  log(a) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / (2 * a^2)
+}
+
+# Benchmark EASY: media y covarianza muestral fija de X_train (sin series temporales)
+mu_easy    <- colMeans(X_tr)
+Sigma_easy <- cov(X_tr)
+
+# Benchmark HARD: modelo AR por serie con covarianza constante (sin GARCH en X4)
+getPred_hard <- function(X_train, X_test_past = NULL) {
+  datos <- if (!is.null(X_test_past) && nrow(X_test_past) > 0) rbind(X_train, X_test_past) else X_train
+  mu_h <- numeric(5)
+  res  <- matrix(NA, nrow = nrow(datos), ncol = 5)
+  for (j in 1:5) {
+    fit <- arima(datos[, j], order = c(ordenes[j], 0, 0), method = "CSS-ML")
+    mu_h[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    res[, j] <- as.numeric(residuals(fit))
+  }
+  list(mu_hat = mu_h, Sigma_hat = cov(res))
+}
+
+# Vuestro getPred (AR + GARCH(1,1) en X4)
+getPred_equipo <- function(X_train, X_test_past = NULL) {
+  datos <- if (!is.null(X_test_past) && nrow(X_test_past) > 0) rbind(X_train, X_test_past) else X_train
+  mu_h <- numeric(5)
+  res  <- matrix(NA, nrow = nrow(datos), ncol = 5)
+  for (j in 1:5) {
+    fit <- arima(datos[, j], order = c(ordenes[j], 0, 0), method = "CSS-ML")
+    mu_h[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    res[, j] <- as.numeric(residuals(fit))
+  }
+  sds <- apply(res, 2, sd)
+  g4 <- tryCatch(suppressWarnings(garchFit(~ garch(1, 1), data = res[, 4], trace = FALSE)), error = function(e) NULL)
+  if (!is.null(g4)) {
+    sd_g <- as.numeric(predict(g4, n.ahead = 1)$standardDeviation[1])
+    if (!is.na(sd_g) && is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  R <- cor(res)
+  S <- diag(sds) %*% R %*% diag(sds)
+  list(mu_hat = mu_h, Sigma_hat = (S + t(S)) / 2)
+}
+
+# ==============================================================================
+# 3. EVALUACIÓN EXACTA SEGÚN LA RÚBRICA DEL PROFESOR
+# ==============================================================================
+
+# Precalculamos pesos de Easy (constantes), Hard, Equipo y Oráculo (verdad teórica)
+w_easy_mv  <- getAlphaMV(mu_easy, Sigma_easy)
+w_easy_log <- getAlphaLog(mu_easy, Sigma_easy)
+w_1N       <- rep(0.2, 5)
+
+u_mv_1N <- u_mv_easy <- u_mv_hard <- u_mv_eq <- u_mv_oraculo <- numeric(n_sim)
+u_lg_1N <- u_lg_easy <- u_lg_hard <- u_lg_eq <- u_lg_oraculo <- numeric(n_sim)
+ret_u_eq <- ret_1N <- numeric(n_sim)
+
+for (t in 1:n_sim) {
+  pasado <- if (t == 1) NULL else X_sim_test[seq_len(t - 1), , drop = FALSE]
+  
+  p_hard <- getPred_hard(X_tr, pasado)
+  p_eq   <- getPred_equipo(X_tr, pasado)
+  
+  # Pesos elegidos antes de observar r_t
+  w_hard_mv  <- getAlphaMV(p_hard$mu_hat, p_hard$Sigma_hat)
+  w_eq_mv    <- getAlphaMV(p_eq$mu_hat,   p_eq$Sigma_hat)
+  w_orac_mv  <- getAlphaMV(mu_reales[[t]], Sigma_reales[[t]])
+  
+  w_hard_log <- getAlphaLog(p_hard$mu_hat, p_hard$Sigma_hat)
+  w_eq_log   <- getAlphaLog(p_eq$mu_hat,   p_eq$Sigma_hat)
+  w_orac_log <- getAlphaLog(mu_reales[[t]], Sigma_reales[[t]])
+  
+  w_eq_u     <- getAlphaU(p_eq$mu_hat, p_eq$Sigma_hat)
+  
+  # 1) Puntuación MV y Log evaluada sobre los MOMENTOS VERDADEROS (mu_reales, Sigma_reales)
+  u_mv_1N[t]      <- Umv(w_1N,       mu_reales[[t]], Sigma_reales[[t]])
+  u_mv_easy[t]    <- Umv(w_easy_mv,  mu_reales[[t]], Sigma_reales[[t]])
+  u_mv_hard[t]    <- Umv(w_hard_mv,  mu_reales[[t]], Sigma_reales[[t]])
+  u_mv_eq[t]      <- Umv(w_eq_mv,    mu_reales[[t]], Sigma_reales[[t]])
+  u_mv_oraculo[t] <- Umv(w_orac_mv,  mu_reales[[t]], Sigma_reales[[t]])
+  
+  u_lg_1N[t]      <- Ulog(w_1N,       mu_reales[[t]], Sigma_reales[[t]])
+  u_lg_easy[t]    <- Ulog(w_easy_log, mu_reales[[t]], Sigma_reales[[t]])
+  u_lg_hard[t]    <- Ulog(w_hard_log, mu_reales[[t]], Sigma_reales[[t]])
+  u_lg_eq[t]      <- Ulog(w_eq_log,   mu_reales[[t]], Sigma_reales[[t]])
+  u_lg_oraculo[t] <- Ulog(w_orac_log, mu_reales[[t]], Sigma_reales[[t]])
+  
+  # 2) Puntuación Inciso 3: Rentabilidad acumulada realizada prod(1 + w' r_t) - 1
+  ret_u_eq[t] <- sum(w_eq_u * X_sim_test[t, ])
+  ret_1N[t]   <- sum(w_1N   * X_sim_test[t, ])
+}
+
+# Tabla comparativa de utilidades medias (Incisos 1 y 2)
+tabla_rubrica <- data.frame(
+  Competidor        = c("Equiponderada (1/N)", "Benchmark EASY (Fijo)", "Benchmark HARD (AR sin GARCH)", "VUESTRO EQUIPO (AR + GARCH)", "Techo Oráculo (Verdad exacta)"),
+  Utilidad_MV_Media = round(c(mean(u_mv_1N), mean(u_mv_easy), mean(u_mv_hard), mean(u_mv_eq), mean(u_mv_oraculo)) * 1000, 4),
+  Utilidad_Log_Media= round(c(mean(u_lg_1N), mean(u_lg_easy), mean(u_lg_hard), mean(u_lg_eq), mean(u_lg_oraculo)) * 1000, 4)
+)
+print(tabla_rubrica)
+
+cat(sprintf("\nInciso 3 — Rentabilidad acumulada realizada getAlphaU: %.2f%% (vs 1/N: %.2f%%)\n",
+            (prod(1 + ret_u_eq) - 1) * 100, (prod(1 + ret_1N) - 1) * 100))
+```
+
+```{r}
+# Comparativa rápida: Vuestro AR(1,1,3,1,1) vs un VAR(1) genérico (posible HARD del profesor)
+# Usando los 20 escenarios reales de test_simulados_profesor.csv
+
+library(vars) # si no lo tienes instalado, dime y lo hacemos con lm() base sin paquetes
+
+train_df <- read.csv("stock_returns_train.csv")
+sim_prof <- read.csv("test_simulados_profesor.csv")
+X_tr <- as.matrix(train_df[, c("X1", "X2", "X3", "X4", "X5")])
+
+# Ajustamos ambos sobre X_tr y medimos error cuadrático medio de predicción (MSE) en los 20 escenarios
+ordenes <- c(1, 1, 3, 1, 1)
+modelos_ar <- lapply(1:5, function(j) arima(X_tr[, j], order = c(ordenes[j], 0, 0), method = "ML"))
+modelo_var <- VAR(X_tr, p = 1, type = "const")
+
+# Predicción a 1 paso sobre el primer día de los 20 escenarios (t = 379)
+test_dia1 <- as.matrix(sim_prof[sim_prof$periodo == 379, c("X1", "X2", "X3", "X4", "X5")])
+
+pred_ar1  <- sapply(modelos_ar, function(m) as.numeric(predict(m, n.ahead = 1)$pred[1]))
+pred_var1 <- sapply(predict(modelo_var, n.ahead = 1)$fcst, function(x) x[1, "fcst"])
+
+mse_ar  <- mean(sweep(test_dia1, 2, pred_ar1)^2)
+mse_var <- mean(sweep(test_dia1, 2, pred_var1)^2)
+
+cat(sprintf("Error (MSE) Vuestro AR(1,1,3,1,1): %.7f\n", mse_ar))
+cat(sprintf("Error (MSE) VAR(1) genérico (HARD): %.7f\n", mse_var))
+```
