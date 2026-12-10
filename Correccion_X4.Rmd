@@ -135,3 +135,69 @@ print(tabla_comparativa)
 ```
 
 Chicos, he estado haciendo la validación día a día en los 120 días reservados (259:378) para comparar qué método funciona mejor para estimar la matriz de covarianzas Sigma_hat antes de pasarle los datos a los optimizadores de cartera.Como vimos en el diagnóstico de residuos que X4 era el único activo con heterocedasticidad condicional ($p\text{-valor} = 0.0000$ en Ljung–Box sobre los residuos al cuadrado), he enfrentado tres alternativas manteniendo nuestros modelos AR para la media (AR(1) en X1, X2, X4, X5 y AR(3) en X3):Covarianza total de todos los residuos acumulados.Ventana móvil de 50 días sobre los residuos (la que teníamos en el borrador).Modelo híbrido con GARCH(1,1) en X4: estimar la varianza condicional de X4 a un paso con un GARCH(1,1), mantener constante la desviación típica residual en los otros cuatro activos homocedásticos y combinarlas con la matriz de correlaciones muestral de los residuos ($\hat{\Sigma}_t = D_t R D_t$).Los resultados en los 120 días de validación son súper claros a favor de meter el GARCH(1,1) en X4:Log-verosimilitud fuera de muestra: sube a 1889.23 (frente a 1878.80 con covarianza total y 1859.60 con ventana móvil de 50 días, que mete demasiado ruido al estimar toda la matriz $5\times 5$ con solo 50 datos).Calibración del riesgo en X4 (varianza de los residuos estandarizados, cuyo ideal es 1.00): baja de 1.430 (covarianza total) y 1.535 (ventana 50) hasta 1.236.Utilidad Media-Varianza realizada: sube un +31.9 % respecto a la covarianza total (0.004017 frente a 0.003046).Utilidad Logarítmica realizada: sube un +38.3 % (0.004012 frente a 0.002900).Así que actualizo getPred metiendo el GARCH(1,1) en X4 con fGarch y ya tenemos cerrada y justificada la función de predicción para el informe.
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+## -----------------------------------------------------------------------------
+# Predicción de la media y covarianza del retorno de los activos a un día:
+getPred <- function(X_train, X_test_past = NULL) {
+  # Objetivo: 
+  # Obtener la predicción de la media y varianza del retorno de los 
+  # activos del día siguiente
+  
+  # Entradas: 
+  # X_train - retorno de los activos del pasado
+  # X_test_past - retorno de los activos del conjunto de test que ya forman 
+  # parte del pasado
+  
+  # Salidas:
+  # Lista de mu_hat media predicha para el día siguiente y Sigma_hat, matriz 
+  # de covarianza predicha para el día siguiente
+  
+  # Órdenes del modelo elegidos tras el análisis inicial:
+  ordenes <- c(1, 1, 3, 1, 1)
+  
+  # Se unen los datos de entrenamiento con los datos de test ya pasados:
+  if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    datos_disponibles <- as.matrix(rbind(X_train, X_test_past))
+  } else {
+    datos_disponibles <- as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    # Predicción del día siguiente: 
+    pred <- predict(fit, n.ahead = 1)
+    mu_hat[j] <- as.numeric(pred$pred[1])
+    # Residuos del ajuste: 
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  # Estimamos la matriz de covarianzas combinando la matriz de correlaciones
+  # de los residuos con la volatilidad condicional GARCH(1,1) para X4
+  # (único activo con heterocedasticidad condicional detectada):
+  sds <- apply(residuos, 2, sd)
+  
+  fit_garch_x4 <- tryCatch(
+    garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_garch_x4)) {
+    sds[4] <- as.numeric(predict(fit_garch_x4, n.ahead = 1)$standardDeviation[1])
+  }
+  
+  R <- cor(residuos)
+  D <- diag(sds)
+  pred_sigma <- D %*% R %*% D
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  return(list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma))
+}
+
+
+```
