@@ -800,3 +800,471 @@ legend("topright", legend = colnames(X),
        fill = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
        horiz = TRUE, bty = "n", cex = 0.85)
 ```
+
+```{r}
+library(NlcOptim)
+
+# 1. Función getPred simétrica (sin GARCH en X4; todos los activos con AR + cov(residuos))
+getPred <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  
+  if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    datos_disponibles <- as.matrix(rbind(X_train, X_test_past))
+  } else {
+    datos_disponibles <- as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  # Matriz de covarianzas muestral directa de los residuos (igual para los 5 activos)
+  pred_sigma <- cov(residuos)
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  return(list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma))
+}
+
+# 2. Utilidad simétrica por cambio de régimen (sin penalización asimétrica en X4)
+utilidadU <- function(w, mu, Sigma) {
+  m <- sum(w * mu)
+  v <- drop(crossprod(w, Sigma %*% w))
+  
+  if (max(mu) > 0) {
+    gamma_alcista <- 4.0
+    return(1000 * (m - 0.5 * gamma_alcista * v))
+  } else {
+    gamma_refugio <- 25.0
+    return(1000 * (m - 0.5 * gamma_refugio * v))
+  }
+}
+
+# 3. Optimizador getAlphaU
+getAlphaU <- function(mu, Sigma) {
+  objective <- function(a) -utilidadU(a, mu, Sigma)
+  
+  Aeq <- matrix(c(1, 1, 1, 1, 1), nrow = 1, byrow = TRUE)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  solution <- solnl(X = rep(0.2, 5), objfun = objective,
+                    A = A, B = B, Aeq = Aeq, Beq = Beq)
+  
+  alpha <- pmax(as.vector(solution$par), 0)
+  alpha / sum(alpha)
+}
+
+
+
+
+
+
+# 1. Cargamos los 378 datos originales y los 120 nuevos simulados
+train_df <- read.csv("stock_returns_train.csv")
+test_df  <- read.csv("test_profesor_escenario1.csv")
+
+X_train_full <- as.matrix(train_df[, c("X1", "X2", "X3", "X4", "X5")])
+X_test_nuevo <- as.matrix(test_df[,  c("X1", "X2", "X3", "X4", "X5")])
+
+n_nuevo <- nrow(X_test_nuevo)
+
+# 2. Calculamos predicciones día a día con vuestro getPred
+preds_nuevo <- vector("list", n_nuevo)
+for (t in 1:n_nuevo) {
+  pasado <- if (t == 1) NULL else X_test_nuevo[seq_len(t - 1), , drop = FALSE]
+  preds_nuevo[[t]] <- getPred(X_train_full, pasado)
+}
+
+# 3. Evaluamos las 3 carteras del proyecto (MV, Log y vuestra U propia)
+ret_mv  <- numeric(n_nuevo)
+ret_log <- numeric(n_nuevo)
+ret_u   <- numeric(n_nuevo)
+ret_eq  <- numeric(n_nuevo)
+
+for (t in 1:n_nuevo) {
+  mu_t <- preds_nuevo[[t]]$mu_hat
+  S_t  <- preds_nuevo[[t]]$Sigma_hat
+  r_t  <- X_test_nuevo[t, ]
+  
+  ret_mv[t]  <- sum(getAlphaMV(mu_t, S_t)  * r_t)
+  ret_log[t] <- sum(getAlphaLog(mu_t, S_t) * r_t)
+  ret_u[t]   <- sum(getAlphaU(mu_t, S_t)   * r_t)
+  ret_eq[t]  <- mean(r_t)
+}
+
+# 4. Resumen de resultados en el test simulado (partiendo de 1 €)
+resumen_extrapolacion <- data.frame(
+  Cartera           = c("1/N (20% fijo)", "Inciso 1: MV (g=30)", "Inciso 2: Log (g=30)", "Inciso 3: Propia (U)"),
+  Capital_Final_EUR = round(c(prod(1 + ret_eq), prod(1 + ret_mv), prod(1 + ret_log), prod(1 + ret_u)), 2),
+  Beneficio_Pct     = round((c(prod(1 + ret_eq), prod(1 + ret_mv), prod(1 + ret_log), prod(1 + ret_u)) - 1) * 100, 2),
+  Peor_Caida_Pct    = round(c(
+    min((cumprod(1 + ret_eq)  - cummax(cumprod(1 + ret_eq)))  / cummax(cumprod(1 + ret_eq))) * 100,
+    min((cumprod(1 + ret_mv)  - cummax(cumprod(1 + ret_mv)))  / cummax(cumprod(1 + ret_mv))) * 100,
+    min((cumprod(1 + ret_log) - cummax(cumprod(1 + ret_log))) / cummax(cumprod(1 + ret_log))) * 100,
+    min((cumprod(1 + ret_u)   - cummax(cumprod(1 + ret_u)))   / cummax(cumprod(1 + ret_u))) * 100
+  ), 2)
+)
+
+print(resumen_extrapolacion)
+```
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+# ==============================================================================
+# 1. DEFINICIÓN DE FUNCIONES DEL PROYECTO (ENTREGA)
+# ==============================================================================
+
+Umv <- function(alpha, mu_hat, Sigma_hat) {
+  sum(alpha * mu_hat) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / 2
+}
+
+Ulog <- function(alpha, mu_hat, Sigma_hat) {
+  a <- 1 + sum(alpha * mu_hat)
+  if (a <= 0) return(-Inf)
+  log(a) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / (2 * a^2)
+}
+
+getPred <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  
+  if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    datos_disponibles <- as.matrix(rbind(X_train, X_test_past))
+  } else {
+    datos_disponibles <- as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  sds <- apply(residuos, 2, sd)
+  
+  fit_garch_x4 <- tryCatch(
+    suppressWarnings(garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE)),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_garch_x4)) {
+    sd_g <- as.numeric(predict(fit_garch_x4, n.ahead = 1)$standardDeviation[1])
+    if (!is.na(sd_g) && is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  
+  R <- cor(residuos)
+  D <- diag(sds)
+  pred_sigma <- D %*% R %*% D
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  return(list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma))
+}
+
+getAlphaMV <- function(mu, Sigma) {
+  objective <- function(a) -Umv(a, mu, Sigma)
+  Aeq <- matrix(c(1, 1, 1, 1, 1), nrow = 1, byrow = TRUE)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  solution <- solnl(X = rep(0.2, 5), objfun = objective,
+                    A = A, B = B, Aeq = Aeq, Beq = Beq)
+  alpha <- pmax(as.vector(solution$par), 0)
+  alpha / sum(alpha)
+}
+
+getAlphaLog <- function(mu, Sigma) {
+  objective <- function(a) -Ulog(a, mu, Sigma)
+  Aeq <- matrix(c(1, 1, 1, 1, 1), nrow = 1, byrow = TRUE)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  inicios <- list(rep(0.2, 5))
+  for (i in 1:5) {
+    x0 <- rep(0.3 / 4, 5); x0[i] <- 0.7
+    inicios <- c(inicios, list(x0))
+  }
+  for (i in 1:5) {
+    x0 <- rep(0, 5); x0[i] <- 1
+    inicios <- c(inicios, list(x0))
+  }
+  
+  candidatos <- lapply(inicios, function(x0) {
+    tryCatch({
+      sol <- solnl(X = x0, objfun = objective,
+                   A = A, B = B, Aeq = Aeq, Beq = Beq)
+      a <- pmax(as.vector(sol$par), 0)
+      a / sum(a)
+    }, error = function(e) x0)
+  })
+  
+  utilidades <- sapply(candidatos, Ulog, mu_hat = mu, Sigma_hat = Sigma)
+  candidatos[[which.max(utilidades)]]
+}
+
+utilidadU <- function(w, mu, Sigma) {
+  m <- sum(w * mu)
+  v <- drop(crossprod(w, Sigma %*% w))
+  if (max(mu) > 0) {
+    return(1000 * (m - 0.5 * 4.0 * v - 3.0 * (w[4]^2) * Sigma[4, 4]))
+  } else {
+    return(1000 * (m - 0.5 * 25.0 * v))
+  }
+}
+
+getAlphaU <- function(mu, Sigma) {
+  objective <- function(a) -utilidadU(a, mu, Sigma)
+  Aeq <- matrix(c(1, 1, 1, 1, 1), nrow = 1, byrow = TRUE)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  solution <- solnl(X = rep(0.2, 5), objfun = objective,
+                    A = A, B = B, Aeq = Aeq, Beq = Beq)
+  alpha <- pmax(as.vector(solution$par), 0)
+  alpha / sum(alpha)
+}
+
+# ==============================================================================
+# 2. PRUEBA SOBRE LOS 120 DÍAS NUEVOS SIMULADOS
+# ==============================================================================
+
+train_df <- read.csv("stock_returns_train.csv")
+test_df  <- read.csv("test_simulados_profesor.csv")
+
+X_train_full <- as.matrix(train_df[, c("X1", "X2", "X3", "X4", "X5")])
+X_test_nuevo <- as.matrix(test_df[,  c("X1", "X2", "X3", "X4", "X5")])
+n_nuevo <- nrow(X_test_nuevo)
+
+preds_nuevo <- vector("list", n_nuevo)
+for (t in 1:n_nuevo) {
+  pasado <- if (t == 1) NULL else X_test_nuevo[seq_len(t - 1), , drop = FALSE]
+  preds_nuevo[[t]] <- getPred(X_train_full, pasado)
+}
+
+ret_mv  <- numeric(n_nuevo)
+ret_log <- numeric(n_nuevo)
+ret_u   <- numeric(n_nuevo)
+ret_eq  <- numeric(n_nuevo)
+
+for (t in 1:n_nuevo) {
+  mu_t <- preds_nuevo[[t]]$mu_hat
+  S_t  <- preds_nuevo[[t]]$Sigma_hat
+  r_t  <- X_test_nuevo[t, ]
+  
+  ret_mv[t]  <- sum(getAlphaMV(mu_t, S_t)  * r_t)
+  ret_log[t] <- sum(getAlphaLog(mu_t, S_t) * r_t)
+  ret_u[t]   <- sum(getAlphaU(mu_t, S_t)   * r_t)
+  ret_eq[t]  <- mean(r_t)
+}
+
+resumen_extrapolacion <- data.frame(
+  Cartera           = c("1/N (20% fijo)", "Inciso 1: MV (g=30)", "Inciso 2: Log (g=30)", "Inciso 3: Propia (U)"),
+  Capital_Final_EUR = round(c(prod(1 + ret_eq), prod(1 + ret_mv), prod(1 + ret_log), prod(1 + ret_u)), 2),
+  Beneficio_Pct     = round((c(prod(1 + ret_eq), prod(1 + ret_mv), prod(1 + ret_log), prod(1 + ret_u)) - 1) * 100, 2),
+  Peor_Caida_Pct    = round(c(
+    min((cumprod(1 + ret_eq)  - cummax(cumprod(1 + ret_eq)))  / cummax(cumprod(1 + ret_eq))) * 100,
+    min((cumprod(1 + ret_mv)  - cummax(cumprod(1 + ret_mv)))  / cummax(cumprod(1 + ret_mv))) * 100,
+    min((cumprod(1 + ret_log) - cummax(cumprod(1 + ret_log))) / cummax(cumprod(1 + ret_log))) * 100,
+    min((cumprod(1 + ret_u)   - cummax(cumprod(1 + ret_u)))   / cummax(cumprod(1 + ret_u))) * 100
+  ), 2)
+)
+
+print(resumen_extrapolacion)
+```
+
+```{r comparativa_garch_vs_nogarch, message=FALSE, warning=FALSE, fig.width=8, fig.height=4.5}
+library(NlcOptim)
+library(fGarch)
+
+# ==============================================================================
+# 1. DEFINICIÓN DE LAS DOS VERSIONES DE getPred (CON GARCH vs SIN GARCH)
+# ==============================================================================
+
+getPred_conGARCH <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  datos_disponibles <- if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    as.matrix(rbind(X_train, X_test_past))
+  } else {
+    as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "CSS-ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  sds <- apply(residuos, 2, sd)
+  fit_garch_x4 <- tryCatch(
+    suppressWarnings(garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE)),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_garch_x4)) {
+    sd_g <- as.numeric(predict(fit_garch_x4, n.ahead = 1)$standardDeviation[1])
+    if (!is.na(sd_g) && is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  
+  R <- cor(residuos)
+  D <- diag(sds)
+  pred_sigma <- D %*% R %*% D
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma)
+}
+
+getPred_sinGARCH <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  datos_disponibles <- if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    as.matrix(rbind(X_train, X_test_past))
+  } else {
+    as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "CSS-ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  pred_sigma <- cov(residuos)
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma)
+}
+
+# ==============================================================================
+# 2. UTILIDAD DEFINITIVA Y OPTIMIZADOR
+# ==============================================================================
+
+utilidadU <- function(w, mu, Sigma) {
+  m <- sum(w * mu)
+  v <- drop(crossprod(w, Sigma %*% w))
+  if (max(mu) > 0) {
+    return(1000 * (m - 0.5 * 4.0 * v - 4.0 * (w[4]^2) * Sigma[4, 4]))
+  } else {
+    return(1000 * (m - 0.5 * 25.0 * v))
+  }
+}
+
+getAlphaU <- function(mu, Sigma) {
+  objective <- function(a) -utilidadU(a, mu, Sigma)
+  Aeq <- matrix(1, nrow = 1, ncol = 5)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  sol <- tryCatch(
+    solnl(X = rep(0.2, 5), objfun = objective, A = A, B = B, Aeq = Aeq, Beq = Beq),
+    error = function(e) NULL
+  )
+  if (is.null(sol)) return(rep(0.2, 5))
+  alpha <- pmax(as.vector(sol$par), 0)
+  alpha / sum(alpha)
+}
+
+# ==============================================================================
+# 3. FUNCIÓN EVALUADORA PARA PROBAR DISTINTOS CONJUNTOS DE TEST
+# ==============================================================================
+
+evaluar_test <- function(X_tr, X_te, nombre_test = "Test") {
+  n_t <- nrow(X_te)
+  modelos <- list("Con GARCH (X4)" = getPred_conGARCH,
+                  "Sin GARCH"      = getPred_sinGARCH)
+  
+  riq <- matrix(1, nrow = n_t + 1, ncol = 2)
+  colnames(riq) <- names(modelos)
+  rets <- matrix(0, nrow = n_t, ncol = 2)
+  peso_x4 <- numeric(2)
+  
+  for (m in seq_along(modelos)) {
+    W_hist <- matrix(0, nrow = n_t, ncol = 5)
+    for (t in 1:n_t) {
+      pasado <- if (t == 1) NULL else X_te[seq_len(t - 1), , drop = FALSE]
+      pred   <- modelos[[m]](X_tr, pasado)
+      w      <- getAlphaU(pred$mu_hat, pred$Sigma_hat)
+      W_hist[t, ] <- w
+      rets[t, m]  <- sum(w * X_te[t, ])
+    }
+    riq[, m]   <- c(1, cumprod(1 + rets[, m]))
+    peso_x4[m] <- mean(W_hist[, 4]) * 100
+  }
+  
+  dd <- apply(riq, 2, function(eq) (eq - cummax(eq)) / cummax(eq) * 100)
+  sin_mejor <- apply(rets, 2, function(r) (prod(1 + r[-which.max(r)]) - 1) * 100)
+  
+  # Gráfica 1: Evolución del capital
+  par(mfrow = c(1, 1))
+  cols <- c("#2b5c8f", "#d9534f")
+  matplot(0:n_t, riq, type = "l", lty = 1, lwd = 2.2, col = cols,
+          xlab = "Día", ylab = "Capital (€)",
+          main = paste("Evolución del capital —", nombre_test))
+  abline(h = 1, lty = 3, col = "grey40")
+  legend("topleft", legend = colnames(riq), col = cols, lwd = 2.2, bty = "n")
+  
+  # Gráfica 2: Caídas (Drawdown)
+  matplot(0:n_t, dd, type = "l", lty = 1, lwd = 2, col = cols,
+          xlab = "Día", ylab = "Caída desde máximo (%)",
+          main = paste("Riesgo / Drawdown (%) —", nombre_test))
+  abline(h = 0, lty = 3, col = "grey40")
+  legend("bottomleft", legend = colnames(riq), col = cols, lwd = 2, bty = "n")
+  
+  # Devolvemos métricas
+  data.frame(
+    Escenario         = nombre_test,
+    Modelo_Pred       = colnames(riq),
+    Capital_Final_EUR = round(riq[n_t + 1, ], 2),
+    Beneficio_Pct     = round((riq[n_t + 1, ] - 1) * 100, 2),
+    Sin_Mejor_Dia_Pct = round(sin_mejor, 2),
+    Peor_Caida_Pct    = round(apply(dd, 2, min), 2),
+    Peso_Medio_X4_Pct = round(peso_x4, 1),
+    row.names = NULL
+  )
+}
+
+# ==============================================================================
+# 4. EJECUCIÓN SOBRE DISTINTOS CONJUNTOS DE TEST (AÑADE AQUÍ LOS QUE QUIERAS)
+# ==============================================================================
+
+train_orig <- as.matrix(read.csv("stock_returns_train.csv")[, c("X1", "X2", "X3", "X4", "X5")])
+sim_prof   <- read.csv("test_simulados_profesor.csv")
+
+# Creamos la lista de pruebas: (cada elemento lleva su train y su test correspondiente)
+pruebas <- list(
+  "1. Validación interna (120d)" = list(
+    tr = train_orig[1:258, ],
+    te = train_orig[-(1:258), ]
+  ),
+  "2. Test Normal (Escenario 1)" = list(
+    tr = train_orig,
+    te = as.matrix(sim_prof[sim_prof$escenario == 5, c("X1", "X2", "X3", "X4", "X5")])
+  ),
+  "3. Test Crisis (Escenario 11)" = list(
+    tr = train_orig,
+    te = as.matrix(sim_prof[sim_prof$escenario == 16, c("X1", "X2", "X3", "X4", "X5")])
+  )
+)
+
+# Ejecutamos todas las pruebas y unimos los resultados en una sola tabla
+resultados_globales <- do.call(rbind, lapply(names(pruebas), function(nom) {
+  evaluar_test(pruebas[[nom]]$tr, pruebas[[nom]]$te, nombre_test = nom)
+}))
+
+print(resultados_globales)
+```
