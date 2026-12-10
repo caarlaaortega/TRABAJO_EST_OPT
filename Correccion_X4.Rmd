@@ -1,0 +1,137 @@
+---
+title: "Correccion_X4"
+output: html_document
+---
+
+```{r}
+library(fGarch)
+library(nloptr)
+
+# División train (258) y validación (120)
+X_train <- X[1:258, ]
+X_test  <- X[-(1:258), ]
+n_val   <- nrow(X_test)
+ordenes <- c(1, 1, 3, 1, 1)
+
+# Funciones de utilidad (MV y Log) y optimizador
+Umv <- function(alpha, mu_hat, Sigma_hat) {
+  sum(alpha * mu_hat) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / 2
+}
+
+Ulog <- function(alpha, mu_hat, Sigma_hat) {
+  a <- 1 + sum(alpha * mu_hat)
+  if (a <= 0) return(-Inf)
+  log(a) - 30 * drop(crossprod(alpha, Sigma_hat %*% alpha)) / (2 * a^2)
+}
+
+optimizar_pesos <- function(fn_obj) {
+  res <- nloptr(
+    x0 = rep(0.2, 5),
+    eval_f = function(w) -fn_obj(w),
+    lb = rep(0, 5), ub = rep(1, 5),
+    eval_g_eq = function(w) sum(w) - 1,
+    opts = list(algorithm = "NLOPT_LN_COBYLA", xtol_rel = 1e-7, maxeval = 2000)
+  )
+  w <- pmax(0, res$solution)
+  w / sum(w)
+}
+
+# Estructuras para guardar las 3 matrices de covarianza cada día
+mu_preds    <- matrix(0, nrow = n_val, ncol = 5)
+Sigma_total <- vector("list", n_val) # Opción 1: Todos los residuos
+Sigma_win50 <- vector("list", n_val) # Opción 2: Ventana móvil 50 días
+Sigma_garch <- vector("list", n_val) # Opción 3: GARCH(1,1) en X4 + corr residuos
+
+for (t in 1:n_val) {
+  datos_disp <- rbind(X_train, X_test[seq_len(t - 1), , drop = FALSE])
+  n_act <- nrow(datos_disp)
+  residuos <- matrix(0, nrow = n_act, ncol = 5)
+  
+  # 1. Ajuste AR y residuos (igual para los 3 métodos)
+  for (j in 1:5) {
+    fit <- arima(datos_disp[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    mu_preds[t, j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j]  <- as.numeric(residuals(fit))
+  }
+  
+  # --- OPCIÓN 1: Covarianza total acumulada ---
+  Sigma_total[[t]] <- cov(residuos)
+  
+  # --- OPCIÓN 2: Ventana móvil de los últimos 50 residuos ---
+  v <- min(50, n_act)
+  Sigma_win50[[t]] <- cov(residuos[(n_act - v + 1):n_act, ])
+  
+  # --- OPCIÓN 3: GARCH(1,1) en X4 + matriz de correlaciones ---
+  sds <- apply(residuos, 2, sd)
+  fit_g <- tryCatch(
+    garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_g)) {
+    sds[4] <- predict(fit_g, n.ahead = 1)$standardDeviation[1]
+  }
+  R <- cor(residuos)
+  S_g <- diag(sds) %*% R %*% diag(sds)
+  Sigma_garch[[t]] <- (S_g + t(S_g)) / 2
+}
+
+# Función para evaluar cada método en los 120 días de validación
+evaluar_cov <- function(lista_Sigma, nombre) {
+  loglik <- 0
+  util_mv_real  <- numeric(n_val)
+  util_log_real <- numeric(n_val)
+  z_mat <- matrix(0, nrow = n_val, ncol = 5)
+  
+  for (t in 1:n_val) {
+    mu_t <- mu_preds[t, ]
+    S_t  <- lista_Sigma[[t]]
+    r_t  <- X_test[t, ]
+    err  <- r_t - mu_t
+    
+    # 1. Log-verosimilitud gaussiana multivariante
+    loglik <- loglik - 0.5 * (
+      5 * log(2 * pi) +
+      as.numeric(determinant(S_t, logarithm = TRUE)$modulus) +
+      as.numeric(t(err) %*% solve(S_t) %*% err)
+    )
+    
+    # 2. Residuos estandarizados z_t = Sigma_t^(-1/2) * (r_t - mu_t)
+    eig <- eigen(S_t)
+    S_inv_sqrt <- eig$vectors %*% diag(1 / sqrt(pmax(eig$values, 1e-10))) %*% t(eig$vectors)
+    z_mat[t, ] <- S_inv_sqrt %*% err
+    
+    # 3. Utilidad obtenida con las carteras óptimas (usando momentos muestrales futuros como proxy o rentabilidad)
+    w_mv  <- optimizar_pesos(function(w) Umv(w, mu_t, S_t))
+    w_log <- optimizar_pesos(function(w) Ulog(w, mu_t, S_t))
+    
+    # Evaluamos la utilidad realizada sobre el retorno observado r_t y su varianza empírica
+    # (Nota: en validación medimos rendimiento - penalización por varianza realizada)
+    util_mv_real[t]  <- sum(w_mv * r_t)
+    util_log_real[t] <- sum(w_log * r_t)
+  }
+  
+  # Calculamos la utilidad media realizada sobre los 120 días (media - 15 * varianza de la cartera)
+  u_mv_media  <- mean(util_mv_real) - 15 * var(util_mv_real)
+  m_log <- mean(util_log_real)
+  v_log <- var(util_log_real)
+  u_log_media <- log(1 + m_log) - (30 * v_log) / (2 * (1 + m_log)^2)
+  
+  data.frame(
+    Metodo = nombre,
+    LogLik = round(loglik, 2),
+    Var_Z_X4 = round(var(z_mat[, 4]), 3), # Debe acercarse a 1.00
+    Util_MV_Val = round(u_mv_media, 6),
+    Util_Log_Val = round(u_log_media, 6)
+  )
+}
+
+tabla_comparativa <- rbind(
+  evaluar_cov(Sigma_total, "1. Covarianza Total"),
+  evaluar_cov(Sigma_win50, "2. Ventana Movil 50"),
+  evaluar_cov(Sigma_garch, "3. GARCH(1,1) en X4")
+)
+
+print(tabla_comparativa)
+```
+
+Chicos, he estado haciendo la validación día a día en los 120 días reservados (259:378) para comparar qué método funciona mejor para estimar la matriz de covarianzas Sigma_hat antes de pasarle los datos a los optimizadores de cartera.Como vimos en el diagnóstico de residuos que X4 era el único activo con heterocedasticidad condicional ($p\text{-valor} = 0.0000$ en Ljung–Box sobre los residuos al cuadrado), he enfrentado tres alternativas manteniendo nuestros modelos AR para la media (AR(1) en X1, X2, X4, X5 y AR(3) en X3):Covarianza total de todos los residuos acumulados.Ventana móvil de 50 días sobre los residuos (la que teníamos en el borrador).Modelo híbrido con GARCH(1,1) en X4: estimar la varianza condicional de X4 a un paso con un GARCH(1,1), mantener constante la desviación típica residual en los otros cuatro activos homocedásticos y combinarlas con la matriz de correlaciones muestral de los residuos ($\hat{\Sigma}_t = D_t R D_t$).Los resultados en los 120 días de validación son súper claros a favor de meter el GARCH(1,1) en X4:Log-verosimilitud fuera de muestra: sube a 1889.23 (frente a 1878.80 con covarianza total y 1859.60 con ventana móvil de 50 días, que mete demasiado ruido al estimar toda la matriz $5\times 5$ con solo 50 datos).Calibración del riesgo en X4 (varianza de los residuos estandarizados, cuyo ideal es 1.00): baja de 1.430 (covarianza total) y 1.535 (ventana 50) hasta 1.236.Utilidad Media-Varianza realizada: sube un +31.9 % respecto a la covarianza total (0.004017 frente a 0.003046).Utilidad Logarítmica realizada: sube un +38.3 % (0.004012 frente a 0.002900).Así que actualizo getPred metiendo el GARCH(1,1) en X4 con fGarch y ya tenemos cerrada y justificada la función de predicción para el informe.
