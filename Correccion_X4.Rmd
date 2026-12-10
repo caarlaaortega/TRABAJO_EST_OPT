@@ -201,3 +201,602 @@ getPred <- function(X_train, X_test_past = NULL) {
 
 
 ```
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+# 1. Preparamos los datos y las predicciones (120 días de validación)
+X_train <- X[1:258, ]
+X_test  <- X[-(1:258), ]
+n_val   <- nrow(X_test)
+
+# Calculamos una sola vez las 120 predicciones con vuestro getPred (con GARCH en X4)
+preds_lista <- vector("list", n_val)
+for (t in 1:n_val) {
+  pasado <- if (t == 1) NULL else X_test[seq_len(t - 1), , drop = FALSE]
+  preds_lista[[t]] <- getPred(X_train, pasado)
+}
+
+# 2. Motor de optimización idéntico al vuestro (pesos >= 0, suma = 1)
+resolver_cartera <- function(fn_utilidad, mu, Sigma) {
+  objective <- function(a) -fn_utilidad(a, mu, Sigma)
+  Aeq <- matrix(1, nrow = 1, ncol = 5)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  sol <- tryCatch(
+    solnl(X = rep(0.2, 5), objfun = objective, A = A, B = B, Aeq = Aeq, Beq = Beq),
+    error = function(e) NULL
+  )
+  if (is.null(sol)) return(rep(0.2, 5))
+  w <- pmax(as.vector(sol$par), 0)
+  w / sum(w)
+}
+
+# 3. Definimos las candidatas a probar para el Inciso 3
+candidatas <- list(
+  "Ref: 1/N (20% cada una)" = function(w, mu, S) 0, # caso especial abajo
+  "A1. MV agresiva (g=2)"   = function(w, mu, S) sum(w * mu) - 2 * drop(crossprod(w, S %*% w)) / 2,
+  "A2. MV moderada (g=5)"   = function(w, mu, S) sum(w * mu) - 5 * drop(crossprod(w, S %*% w)) / 2,
+  "B. Kelly / Log (g=3)"    = function(w, mu, S) {
+    a <- 1 + sum(w * mu); if (a <= 0) return(-1e9)
+    log(a) - 3 * drop(crossprod(w, S %*% w)) / (2 * a^2)
+  },
+  "C. Ratio Sharpe"         = function(w, mu, S) sum(w * mu) / (sqrt(drop(crossprod(w, S %*% w))) + 1e-4),
+  "D1. MV(g=3) + Div(0.01)" = function(w, mu, S) sum(w * mu) - 3 * drop(crossprod(w, S %*% w)) / 2 - 0.01 * sum(w^2),
+  "D2. MV(g=3) + Div(0.03)" = function(w, mu, S) sum(w * mu) - 3 * drop(crossprod(w, S %*% w)) / 2 - 0.03 * sum(w^2)
+)
+
+# 4. Simulamos los 120 días para cada candidata
+n_cand <- length(candidatas)
+riqueza <- matrix(1, nrow = n_val + 1, ncol = n_cand)
+colnames(riqueza) <- names(candidatas)
+pesos_medios <- matrix(0, nrow = n_cand, ncol = 5)
+rownames(pesos_medios) <- names(candidatas)
+colnames(pesos_medios) <- colnames(X)
+n_activos_usados <- numeric(n_cand)
+
+for (k in 1:n_cand) {
+  rets <- numeric(n_val)
+  W_hist <- matrix(0, nrow = n_val, ncol = 5)
+  
+  for (t in 1:n_val) {
+    mu_t <- preds_lista[[t]]$mu_hat
+    S_t  <- preds_lista[[t]]$Sigma_hat
+    
+    w <- if (k == 1) rep(0.2, 5) else resolver_cartera(candidatas[[k]], mu_t, S_t)
+    W_hist[t, ] <- w
+    rets[t] <- sum(w * X_test[t, ])
+  }
+  
+  riqueza[, k] <- c(1, cumprod(1 + rets))
+  pesos_medios[k, ] <- colMeans(W_hist)
+  # Número efectivo de activos cada día (1 = todo a un activo, 5 = repartido igual)
+  n_activos_usados[k] <- mean(1 / rowSums(W_hist^2))
+}
+
+# 5. TABLA RESUMEN CLARA PARA TOMAR LA DECISIÓN
+max_drawdown <- apply(riqueza, 2, function(eq) {
+  pico <- cummax(eq)
+  min((eq - pico) / pico) * 100
+})
+
+tabla_inciso3 <- data.frame(
+  Estrategia       = names(candidatas),
+  Rentab_Acum_Pct  = round((riqueza[n_val + 1, ] - 1) * 100, 2),
+  Peor_Caida_Pct   = round(max_drawdown, 2),
+  Activos_Efectivos= round(n_activos_usados, 2),
+  Peso_X4_Pct      = round(pesos_medios[, 4] * 100, 1)
+)
+rownames(tabla_inciso3) <- NULL
+print(tabla_inciso3)
+
+cat("\nReparto medio en cada acción (%):\n")
+print(round(pesos_medios * 100, 1))
+
+# 6. GRÁFICAS COMPARATIVAS
+
+colores <- c("grey40", "firebrick", "tomato", "royalblue3", "darkgreen", "purple3", "darkorange2")
+
+# Gráfica 1: Evolución de 1 € invertido durante los 120 días
+matplot(0:n_val, riqueza, type = "l", lty = 1, lwd = 2, col = colores,
+        xlab = "Día de validación", ylab = "Capital acumulado (base 1 €)",
+        main = "Evolución del capital (120 días)")
+abline(h = 1, lty = 3, col = "black")
+legend("topleft", legend = names(candidatas), col = colores, lwd = 2, bty = "n", cex = 0.72)
+
+# Gráfica 2: Pesos medios por activo (para ver cuánto diversifica cada una)
+barplot(t(pesos_medios[-1, ]) * 100, beside = FALSE, col = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
+        las = 2, cex.names = 0.75, ylab = "Peso medio (%)",
+        main = "Diversificación media por activo")
+legend("topright", legend = colnames(X), fill = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
+       bty = "n", cex = 0.75)
+```
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+# 1. Actualizamos getPred blindando el Warning de NaNs en el GARCH
+getPred <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  
+  if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    datos_disponibles <- as.matrix(rbind(X_train, X_test_past))
+  } else {
+    datos_disponibles <- as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  sds <- apply(residuos, 2, sd)
+  
+  fit_garch_x4 <- tryCatch(
+    suppressWarnings(garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE)),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_garch_x4)) {
+    sd_g <- as.numeric(predict(fit_garch_x4, n.ahead = 1)$standardDeviation[1])
+    if (!is.na(sd_g) && is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  
+  R <- cor(residuos)
+  D <- diag(sds)
+  pred_sigma <- D %*% R %*% D
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  return(list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma))
+}
+
+# 2. Calculamos las 120 predicciones en validación
+X_train <- X[1:258, ]
+X_test  <- X[-(1:258), ]
+n_val   <- nrow(X_test)
+
+preds_lista <- vector("list", n_val)
+for (t in 1:n_val) {
+  pasado <- if (t == 1) NULL else X_test[seq_len(t - 1), , drop = FALSE]
+  preds_lista[[t]] <- getPred(X_train, pasado)
+}
+
+# 3. Optimizador idéntico al de entrega
+resolver_cartera <- function(fn_utilidad, mu, Sigma) {
+  objective <- function(a) -fn_utilidad(a, mu, Sigma)
+  Aeq <- matrix(1, nrow = 1, ncol = 5)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  sol <- tryCatch(
+    solnl(X = rep(0.2, 5), objfun = objective, A = A, B = B, Aeq = Aeq, Beq = Beq),
+    error = function(e) NULL
+  )
+  if (is.null(sol)) return(rep(0.2, 5))
+  w <- pmax(as.vector(sol$par), 0)
+  w / sum(w)
+}
+
+# 4. Competencia entre las mejores anteriores y las 4 nuevas
+candidatas2 <- list(
+  "A2. MV moderada (g=5)"     = function(w, mu, S) sum(w * mu) - 5 * drop(crossprod(w, S %*% w)) / 2,
+  "B. Kelly / Log puro (g=3)" = function(w, mu, S) {
+    a <- 1 + sum(w * mu); if (a <= 0) return(-1e9)
+    log(a) - 3 * drop(crossprod(w, S %*% w)) / (2 * a^2)
+  },
+  "N1. Kelly(3) + Div(0.004)" = function(w, mu, S) {
+    a <- 1 + sum(w * mu); if (a <= 0) return(-1e9)
+    log(a) - 3 * drop(crossprod(w, S %*% w)) / (2 * a^2) - 0.004 * sum(w^2)
+  },
+  "N2. MV(4) + Div(0.004)"    = function(w, mu, S) {
+    sum(w * mu) - 4 * drop(crossprod(w, S %*% w)) / 2 - 0.004 * sum(w^2)
+  },
+  "N3. Kelly(3) + Entropia"   = function(w, mu, S) {
+    a <- 1 + sum(w * mu); if (a <= 0) return(-1e9)
+    w_pos <- pmax(w, 1e-8)
+    log(a) - 3 * drop(crossprod(w, S %*% w)) / (2 * a^2) - 0.002 * sum(w_pos * log(w_pos))
+  },
+  "N4. Kelly + Div + FrenoX4" = function(w, mu, S) {
+    a <- 1 + sum(w * mu); if (a <= 0) return(-1e9)
+    log(a) - 3 * drop(crossprod(w, S %*% w)) / (2 * a^2) - 0.004 * sum(w^2) - 0.003 * (w[4]^2)
+  }
+)
+
+n_cand <- length(candidatas2)
+riqueza <- matrix(1, nrow = n_val + 1, ncol = n_cand)
+colnames(riqueza) <- names(candidatas2)
+ret_diarios <- matrix(0, nrow = n_val, ncol = n_cand)
+pesos_medios <- matrix(0, nrow = n_cand, ncol = 5)
+rownames(pesos_medios) <- names(candidatas2)
+colnames(pesos_medios) <- colnames(X)
+activos_ef <- numeric(n_cand)
+
+for (k in 1:n_cand) {
+  W_hist <- matrix(0, nrow = n_val, ncol = 5)
+  for (t in 1:n_val) {
+    w <- resolver_cartera(candidatas2[[k]], preds_lista[[t]]$mu_hat, preds_lista[[t]]$Sigma_hat)
+    W_hist[t, ] <- w
+    ret_diarios[t, k] <- sum(w * X_test[t, ])
+  }
+  riqueza[, k] <- c(1, cumprod(1 + ret_diarios[, k]))
+  pesos_medios[k, ] <- colMeans(W_hist)
+  activos_ef[k] <- mean(1 / rowSums(W_hist^2))
+}
+
+# Quitamos el mejor día individual de cada estrategia para medir consistencia real
+rent_sin_mejor_dia <- apply(ret_diarios, 2, function(r) {
+  r_sin <- r[-which.max(r)]
+  (prod(1 + r_sin) - 1) * 100
+})
+
+max_dd <- apply(riqueza, 2, function(eq) min((eq - cummax(eq)) / cummax(eq)) * 100)
+
+# Capital final partiendo de 1 € (reinvirtiendo cada día) y porcentaje de beneficio
+capital_final_eur <- riqueza[n_val + 1, ]
+beneficio_pct     <- (capital_final_eur - 1) * 100
+
+tabla_final <- data.frame(
+  Estrategia         = names(candidatas2),
+  Capital_Final_EUR  = round(capital_final_eur, 2),
+  Beneficio_Pct      = round(beneficio_pct, 2),
+  Sin_Mejor_Dia_Pct  = round(rent_sin_mejor_dia, 2),
+  Peor_Caida_Pct     = round(max_dd, 2),
+  Activos_Efectivos  = round(activos_ef, 2),
+  Peso_X4_Pct        = round(pesos_medios[, 4] * 100, 1)
+)
+rownames(tabla_final) <- NULL
+print(tabla_final)
+
+# Gráficas comparativas
+
+cols <- c("tomato", "royalblue3", "purple3", "darkorange2", "seagreen", "black")
+matplot(0:n_val, riqueza, type = "l", lty = 1, lwd = 2, col = cols,
+        xlab = "Día de validación", ylab = "Capital acumulado (base 1 €)",
+        main = "Comparativa final Inciso 3")
+abline(h = 1, lty = 3)
+legend("topleft", legend = names(candidatas2), col = cols, lwd = 2, bty = "n", cex = 0.72)
+
+barplot(t(pesos_medios) * 100, beside = FALSE,
+        col = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
+        las = 2, cex.names = 0.72, ylab = "Peso medio (%)",
+        main = "Reparto medio por acción")
+legend("topright", legend = colnames(X),
+       fill = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"), bty = "n", cex = 0.72)
+
+# 1. Definimos las 3 candidatas diseñadas para superar el 119.93%
+candidatas_pro <- list(
+  "Ref: MV moderada (g=5) [119.9%]" = function(w, mu, S) {
+    sum(w * mu) - 5 * drop(crossprod(w, S %*% w)) / 2
+  },
+  
+  "1. Kelly + Ratio Sharpe (g=1.5)" = function(w, mu, S) {
+    m <- sum(w * mu)
+    if (1 + m <= 0) return(-1e9)
+    sd_p <- sqrt(drop(crossprod(w, S %*% w)))
+    # Maximiza interés compuesto + eficiencia retorno/riesgo
+    log(1 + m) - 0.75 * (sd_p^2) + 0.015 * (m / (sd_p + 1e-4))
+  },
+  
+  "2. MV Boost (g=4.5 + impulso)" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    # Igual que MV pero acelera cuando la señal predicha es fuerte
+    m + 8 * (m^2) * sign(m) - 2.25 * v
+  },
+  
+  "3. Kelly Dinamico sin Entropia" = function(w, mu, S) {
+    m <- sum(w * mu)
+    if (1 + m <= 0) return(-1e9)
+    v <- drop(crossprod(w, S %*% w))
+    # Solo frena si la volatilidad de X4 (S[4,4]) se dispara respecto a su media (0.0027)
+    factor_alerta <- 1 + 300 * max(0, S[4, 4] - 0.0027)
+    log(1 + m) - 0.5 * (1.8 * factor_alerta) * v
+  }
+)
+
+# 2. Simulamos los 120 días
+n_p <- length(candidatas_pro)
+riq_p  <- matrix(1, nrow = n_val + 1, ncol = n_p)
+colnames(riq_p) <- names(candidatas_pro)
+rets_p <- matrix(0, nrow = n_val, ncol = n_p)
+act_p  <- numeric(n_p)
+px4_p  <- numeric(n_p)
+
+for (k in 1:n_p) {
+  W_h <- matrix(0, nrow = n_val, ncol = 5)
+  for (t in 1:n_val) {
+    w <- resolver_cartera(candidatas_pro[[k]], preds_lista[[t]]$mu_hat, preds_lista[[t]]$Sigma_hat)
+    W_h[t, ] <- w
+    rets_p[t, k] <- sum(w * X_test[t, ])
+  }
+  riq_p[, k] <- c(1, cumprod(1 + rets_p[, k]))
+  act_p[k]   <- mean(1 / rowSums(W_h^2))
+  px4_p[k]   <- mean(W_h[, 4]) * 100
+}
+
+sin_mejor_p <- apply(rets_p, 2, function(r) (prod(1 + r[-which.max(r)]) - 1) * 100)
+peor_dd_p   <- apply(riq_p, 2, function(eq) min((eq - cummax(eq)) / cummax(eq)) * 100)
+
+tabla_pro <- data.frame(
+  Estrategia        = names(candidatas_pro),
+  Capital_Final_EUR = round(riq_p[n_val + 1, ], 2),
+  Beneficio_Pct     = round((riq_p[n_val + 1, ] - 1) * 100, 2),
+  Sin_Mejor_Dia_Pct = round(sin_mejor_p, 2),
+  Peor_Caida_Pct    = round(peor_dd_p, 2),
+  Activos_Efectivos = round(act_p, 2),
+  Peso_X4_Pct       = round(px4_p, 1)
+)
+rownames(tabla_pro) <- NULL
+print(tabla_pro)
+
+candidatas_creativas <- list(
+  "Ref: MV moderada (g=5) [119.9%]" = function(w, mu, S) {
+    1000 * (sum(w * mu) - 5 * drop(crossprod(w, S %*% w)) / 2)
+  },
+  
+  # 1. Utilidad Exponencial (CARA): penaliza colas extremas sin freír las subidas
+  "1. Exponencial CARA (a=6)" = function(w, mu, S) {
+    a <- 6
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    # Maximizar -E[exp(-a*R)] equivale a maximizar m - 0.5*a*v + (a^2/6)*...
+    1000 * (m - 0.5 * a * v)
+  },
+  
+  # 2. Cambio de Régimen (Alcista vs Bajista):
+  # Si hay algún activo con mu > 0, busca rentabilidad con g=5.5;
+  # Si TODOS tienen mu <= 0, entra en modo refugio (mínima varianza pura g=25)
+  "2. Regimen Alcista/Bajista" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    if (max(mu) > 0) {
+      return(1000 * (m - 0.5 * 5.5 * v))
+    } else {
+      return(1000 * (m - 0.5 * 25 * v))
+    }
+  },
+  
+  # 3. Aversión al riesgo específica sobre X4 (g=3.5 general + freno extra solo en X4)
+  "3. Riesgo Asimetrico X4" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    # Deja correr X1,X2,X3,X5 con g=3.5, pero frena el exceso de varianza de X4
+    penalizacion_x4 <- 3.5 * (w[4]^2) * S[4, 4]
+    1000 * (m - 0.5 * 3.5 * v - penalizacion_x4)
+  },
+  
+  # 4. Híbrida Régimen + Asimetría X4 + Escalado preciso
+  "4. Hibrida Regimen + AsimX4" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    if (max(mu) > 0) {
+      pen_x4 <- 3.0 * (w[4]^2) * S[4, 4]
+      return(1000 * (m - 0.5 * 4.0 * v - pen_x4))
+    } else {
+      return(1000 * (m - 0.5 * 25 * v))
+    }
+  }
+)
+
+# Simulamos los 120 días
+n_cr <- length(candidatas_creativas)
+riq_cr  <- matrix(1, nrow = n_val + 1, ncol = n_cr)
+colnames(riq_cr) <- names(candidatas_creativas)
+rets_cr <- matrix(0, nrow = n_val, ncol = n_cr)
+act_cr  <- numeric(n_cr)
+px4_cr  <- numeric(n_cr)
+
+for (k in 1:n_cr) {
+  W_h <- matrix(0, nrow = n_val, ncol = 5)
+  for (t in 1:n_val) {
+    w <- resolver_cartera(candidatas_creativas[[k]], preds_lista[[t]]$mu_hat, preds_lista[[t]]$Sigma_hat)
+    W_h[t, ] <- w
+    rets_cr[t, k] <- sum(w * X_test[t, ])
+  }
+  riq_cr[, k] <- c(1, cumprod(1 + rets_cr[, k]))
+  act_cr[k]   <- mean(1 / rowSums(W_h^2))
+  px4_cr[k]   <- mean(W_h[, 4]) * 100
+}
+
+sin_mejor_cr <- apply(rets_cr, 2, function(r) (prod(1 + r[-which.max(r)]) - 1) * 100)
+peor_dd_cr   <- apply(riq_cr, 2, function(eq) min((eq - cummax(eq)) / cummax(eq)) * 100)
+
+tabla_creativa <- data.frame(
+  Estrategia        = names(candidatas_creativas),
+  Capital_Final_EUR = round(riq_cr[n_val + 1, ], 2),
+  Beneficio_Pct     = round((riq_cr[n_val + 1, ] - 1) * 100, 2),
+  Sin_Mejor_Dia_Pct = round(sin_mejor_cr, 2),
+  Peor_Caida_Pct    = round(peor_dd_cr, 2),
+  Activos_Efectivos = round(act_cr, 2),
+  Peso_X4_Pct       = round(px4_cr, 1)
+)
+rownames(tabla_creativa) <- NULL
+print(tabla_creativa)
+
+
+```
+
+```{r}
+library(NlcOptim)
+library(fGarch)
+
+# 1. Función getPred definitiva (AR + GARCH(1,1) en X4)
+getPred <- function(X_train, X_test_past = NULL) {
+  ordenes <- c(1, 1, 3, 1, 1)
+  
+  if (!is.null(X_test_past) && nrow(X_test_past) > 0) {
+    datos_disponibles <- as.matrix(rbind(X_train, X_test_past))
+  } else {
+    datos_disponibles <- as.matrix(X_train)
+  }
+  
+  mu_hat <- numeric(5)
+  residuos <- matrix(NA, nrow = nrow(datos_disponibles), ncol = 5)
+  
+  for (j in 1:5) {
+    fit <- arima(datos_disponibles[, j], order = c(ordenes[j], 0, 0), method = "ML")
+    mu_hat[j] <- as.numeric(predict(fit, n.ahead = 1)$pred[1])
+    residuos[, j] <- as.numeric(residuals(fit))
+  }
+  
+  sds <- apply(residuos, 2, sd)
+  
+  fit_garch_x4 <- tryCatch(
+    suppressWarnings(garchFit(~ garch(1, 1), data = residuos[, 4], trace = FALSE)),
+    error = function(e) NULL
+  )
+  if (!is.null(fit_garch_x4)) {
+    sd_g <- as.numeric(predict(fit_garch_x4, n.ahead = 1)$standardDeviation[1])
+    if (!is.na(sd_g) && is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  
+  R <- cor(residuos)
+  D <- diag(sds)
+  pred_sigma <- D %*% R %*% D
+  pred_sigma <- (pred_sigma + t(pred_sigma)) / 2
+  
+  return(list("mu_hat" = mu_hat, "Sigma_hat" = pred_sigma))
+}
+
+# 2. División train / validación y predicciones de los 120 días
+X_train <- X[1:258, ]
+X_test  <- X[-(1:258), ]
+n_val   <- nrow(X_test)
+
+preds_lista <- vector("list", n_val)
+for (t in 1:n_val) {
+  pasado <- if (t == 1) NULL else X_test[seq_len(t - 1), , drop = FALSE]
+  preds_lista[[t]] <- getPred(X_train, pasado)
+}
+
+# 3. Optimizador idéntico al de entrega
+resolver_cartera <- function(fn_utilidad, mu, Sigma) {
+  objective <- function(a) -fn_utilidad(a, mu, Sigma)
+  Aeq <- matrix(1, nrow = 1, ncol = 5)
+  Beq <- 1
+  A <- rbind(-diag(5), diag(5))
+  B <- c(rep(0, 5), rep(1, 5))
+  
+  sol <- tryCatch(
+    solnl(X = rep(0.2, 5), objfun = objective, A = A, B = B, Aeq = Aeq, Beq = Beq),
+    error = function(e) NULL
+  )
+  if (is.null(sol)) return(rep(0.2, 5))
+  w <- pmax(as.vector(sol$par), 0)
+  w / sum(w)
+}
+
+# 4. Top 5 estrategias con mayor beneficio de todas las probadas
+top5_estrategias <- list(
+  "1. Exponencial CARA (a=6)" = function(w, mu, S) {
+    1000 * (sum(w * mu) - 0.5 * 6 * drop(crossprod(w, S %*% w)))
+  },
+  
+  "2. Regimen Alcista/Bajista" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    if (max(mu) > 0) 1000 * (m - 0.5 * 5.5 * v) else 1000 * (m - 0.5 * 25 * v)
+  },
+  
+  "3. Hibrida Regimen + AsimX4" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    if (max(mu) > 0) {
+      1000 * (m - 0.5 * 4.0 * v - 3.0 * (w[4]^2) * S[4, 4])
+    } else {
+      1000 * (m - 0.5 * 25.0 * v)
+    }
+  },
+  
+  "4. MV moderada (g=5)" = function(w, mu, S) {
+    1000 * (sum(w * mu) - 0.5 * 5.0 * drop(crossprod(w, S %*% w)))
+  },
+  
+  "5. Riesgo Asimetrico X4" = function(w, mu, S) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, S %*% w))
+    1000 * (m - 0.5 * 3.5 * v - 3.5 * (w[4]^2) * S[4, 4])
+  }
+)
+
+# 5. Simulación en los 120 días
+n_top <- length(top5_estrategias)
+riqueza <- matrix(1, nrow = n_val + 1, ncol = n_top)
+colnames(riqueza) <- names(top5_estrategias)
+ret_diarios <- matrix(0, nrow = n_val, ncol = n_top)
+pesos_medios <- matrix(0, nrow = n_top, ncol = 5)
+rownames(pesos_medios) <- names(top5_estrategias)
+colnames(pesos_medios) <- colnames(X)
+activos_ef <- numeric(n_top)
+
+for (k in 1:n_top) {
+  W_hist <- matrix(0, nrow = n_val, ncol = 5)
+  for (t in 1:n_val) {
+    w <- resolver_cartera(top5_estrategias[[k]], preds_lista[[t]]$mu_hat, preds_lista[[t]]$Sigma_hat)
+    W_hist[t, ] <- w
+    ret_diarios[t, k] <- sum(w * X_test[t, ])
+  }
+  riqueza[, k] <- c(1, cumprod(1 + ret_diarios[, k]))
+  pesos_medios[k, ] <- colMeans(W_hist)
+  activos_ef[k] <- mean(1 / rowSums(W_hist^2))
+}
+
+# Serie diaria de caídas desde máximos (Drawdown en %)
+drawdowns <- apply(riqueza, 2, function(eq) (eq - cummax(eq)) / cummax(eq) * 100)
+peor_caida <- apply(drawdowns, 2, min)
+sin_mejor_dia <- apply(ret_diarios, 2, function(r) (prod(1 + r[-which.max(r)]) - 1) * 100)
+vol_anualizada <- apply(ret_diarios, 2, sd) * sqrt(252) * 100
+
+# 6. Tabla resumen completa del Top 5
+tabla_top5 <- data.frame(
+  Estrategia         = names(top5_estrategias),
+  Capital_Final_EUR  = round(riqueza[n_val + 1, ], 2),
+  Beneficio_Pct      = round((riqueza[n_val + 1, ] - 1) * 100, 2),
+  Sin_Mejor_Dia_Pct  = round(sin_mejor_dia, 2),
+  Peor_Caida_Pct     = round(peor_caida, 2),
+  Volatilidad_Anual  = round(vol_anualizada, 1),
+  Activos_Efectivos  = round(activos_ef, 2)
+)
+rownames(tabla_top5) <- NULL
+print(tabla_top5)
+
+cat("\nPeso medio invertido en cada activo (%):\n")
+print(round(pesos_medios * 100, 1))
+
+# Restablecemos a 1 gráfica por ventana (gráficas independientes)
+par(mfrow = c(1, 1))
+cols <- c("#d9534f", "#f0ad4e", "#2b5c8f", "#5cb85c", "#9b59b6")
+
+# --- GRÁFICA 1: Evolución del capital (base 1 €) ---
+matplot(0:n_val, riqueza, type = "l", lty = 1, lwd = 2.2, col = cols,
+        xlab = "Día de validación", ylab = "Capital acumulado (€)",
+        main = "Evolución del capital (base 1 €)")
+abline(h = 1, lty = 3, col = "grey40")
+legend("topleft", legend = names(top5_estrategias), col = cols, lwd = 2.2, bty = "n", cex = 0.85)
+
+# --- GRÁFICA 2: Perfil de bajadas / Riesgo (Drawdown %) ---
+matplot(0:n_val, drawdowns, type = "l", lty = 1, lwd = 2, col = cols,
+        xlab = "Día de validación", ylab = "Caída desde máximo (%)",
+        main = "Perfil de bajadas / Riesgo (Drawdown %)")
+abline(h = 0, lty = 3, col = "grey40")
+legend("bottomleft", legend = names(top5_estrategias), col = cols, lwd = 2, bty = "n", cex = 0.85)
+
+# --- GRÁFICA 3: Reparto medio de inversión por activo ---
+barplot(t(pesos_medios) * 100, beside = TRUE,
+        col = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
+        ylim = c(0, max(pesos_medios * 100) + 6),
+        las = 2, cex.names = 0.85,
+        ylab = "Peso medio diario (%)",
+        main = "Reparto medio de inversión por activo")
+legend("topright", legend = colnames(X),
+       fill = c("#2b5c8f", "#4a89dc", "#48cfad", "#ed5565", "#ffce54"),
+       horiz = TRUE, bty = "n", cex = 0.85)
+```
