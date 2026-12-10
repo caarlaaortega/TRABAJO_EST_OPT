@@ -159,8 +159,13 @@ getAlphaLog <- function(mu, Sigma) {
 #' @param Sigma Matriz de covarianzas prevista de 5 × 5.
 #' @return Valor escalar de utilidad, mayor para una cartera preferida según el criterio.
 utilidadU <- function(w, mu, Sigma) {
-  gamma <- 10
-  sum(w * mu) - gamma * drop(crossprod(w, Sigma %*% w)) / 2
+  m <- sum(w * mu)
+  v <- drop(crossprod(w, Sigma %*% w))
+  if (max(mu) > 0) {
+    return(1000 * (m - 0.5 * 4.0 * v - 4.0 * (w[4]^2) * Sigma[4, 4]))
+  } else {
+    return(1000 * (m - 0.5 * 25.0 * v))
+  }
 }
 
 
