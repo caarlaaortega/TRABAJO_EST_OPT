@@ -1,0 +1,113 @@
+---
+title: "Predicción y optimización de carteras"
+author: Francisco Jiménez Jiménez, Sara Marquínez Díaz, Carla Ortega Fernández, Alejandra
+  Vinjoy Lliso
+date: "Diciembre 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+  word_document: default
+geometry: margin=2cm
+fontsize: 10pt
+header-includes:
+  - \usepackage[most]{tcolorbox}
+  - \newtcolorbox{definicion}[1][]{colback=blue!5,colframe=blue!60!black,fonttitle=\bfseries,title=#1,breakable}
+  - \newtcolorbox{idea}[1][]{colback=green!5,colframe=green!45!black,fonttitle=\bfseries,title=#1,breakable}
+  - \newtcolorbox{cuidado}[1][]{colback=red!5,colframe=red!60!black,fonttitle=\bfseries,title=#1,breakable}
+---
+
+<!--
+INFORME BASE (sin código). Máximo 4 páginas.
+- Lo que ya está redactado sale del análisis inicial y del getPred actual: revisadlo.
+- [PENDIENTE: ...] = falta información o resultados.
+- [FIGURA: ...] = sitio reservado para un gráfico o una tabla, para añadir cuando esté todo hecho.
+-->
+
+```{=latex}
+\begin{definicion}[Definición]
+```
+
+Ejemplo de como poner cosas a modo latex. Añadir fotos, etc
+
+```{=latex}
+\end{definicion}
+```
+
+
+# Planteamiento
+
+El objetivo del proyecto es construir una estrategia de inversión diaria sobre cinco activos (X1 a X5). Cada día, antes de observar los rendimientos, se toman dos decisiones:
+
+1. **Predicción** (`getPred`): se estiman la media $\hat\mu$ (vector de cinco componentes) y la matriz de covarianzas $\hat\Sigma$ (de $5\times5$) de los rendimientos del día siguiente, usando solo la información disponible hasta ese momento.
+2. **Optimización** (`getAlphaMV`, `getAlphaLog`, `getAlphaU`): a partir de $\hat\mu$ y $\hat\Sigma$ se eligen unos pesos $w$ no negativos que suman uno, maximizando una utilidad que equilibra rentabilidad esperada y riesgo.
+
+La misma función de predicción se comparte en los tres incisos; solo cambia el criterio de optimización. Para tomar y validar las decisiones, los modelos se ajustan con las 258 primeras observaciones y se evalúan en las 120 siguientes, prediciendo un día cada vez y añadiendo cada día observado a los datos disponibles, igual que se hará en el periodo de prueba.
+
+[FIGURA (opcional): esquema del proceso diario: datos pasados → getPred → $(\hat\mu,\hat\Sigma)$ → getAlpha → pesos → rendimiento observado.]
+
+# Predicción de las medias
+
+**Análisis de las series.** Los rendimientos de los cinco activos fluctúan alrededor de cero, sin tendencia ni estacionalidad, y pueden tratarse como estacionarios. Difieren sobre todo en escala: X1, X2 y X5 tienen una desviación típica diaria cercana al 1 %, X3 alrededor del 1,4 % y X4 del 5,2 %. El contraste de Ljung–Box rechaza con claridad que las series sean ruido blanco en los cinco activos, por lo que su media condicional puede predecirse a partir del pasado y tiene sentido usar modelos de series temporales en lugar de la media histórica.
+
+**Modelo elegido.** Se ajusta un modelo autorregresivo AR($p$) a cada activo, con órdenes $(1, 1, 3, 1, 1)$, y se reajusta cada día con todos los datos disponibles. La elección se justifica así:
+
+- La PACF presenta una única barra clara en el retardo 1 para X1, X2, X4 y X5, y en el retardo 2 para X3.
+- Los criterios AIC y BIC eligen un AR(1) para X1, X2, X4 y X5. En X3, AR(2) y AR(3) son casi equivalentes, pero se elige AR(3) porque el AR(2) deja autocorrelación en los residuos.
+- Los residuos de los modelos elegidos no presentan autocorrelación significativa (Ljung–Box).
+- Para X4, el activo más difícil de predecir, se compararon los modelos más frecuentes propuestos por `auto.arima`. Sus errores de predicción fueron prácticamente iguales, por lo que se mantuvo el AR(1) por sencillez.
+
+[FIGURA: tabla con el RMSE de validación del AR frente a la media histórica para cada activo, o predicción frente a valor real con bandas de $\pm2\hat\sigma$ para dos activos (por ejemplo, X2 y X4).]
+
+[PENDIENTE: comentar la tabla o la figura en 1-2 frases. Por ejemplo, en qué activos el AR mejora más a la media histórica y por qué el error de X4 es mayor.]
+
+# Predicción de la covarianza
+
+La matriz de covarianzas se estima a partir de los **residuos** de los modelos AR, ya que el riesgo relevante para la cartera es la parte del rendimiento que el modelo no es capaz de predecir. Se utilizan los residuos de los **últimos 50 días** (ventana móvil), para que la estimación se adapte a los cambios de volatilidad. Esto es especialmente importante en X4, cuyos residuos al cuadrado muestran rachas de volatilidad (autocorrelación significativa en varios retardos).
+
+[PENDIENTE: si se comparan alternativas (toda la muestra, otras ventanas, suavizado exponencial), indicar cuál se eligió y con qué criterio (log-verosimilitud y cobertura del intervalo al 95 % en validación). Si se cambia el método, actualizar este apartado para que coincida con el código.]
+
+[FIGURA: tabla de comparación de métodos de covarianza, o volatilidad predicha de X4 superpuesta al valor absoluto de sus rendimientos.]
+
+# Optimización de las carteras
+
+En los tres incisos, cada día se resuelve el problema
+$$\max_{w}\; U(w) \quad \text{sujeto a} \quad \sum_{i=1}^5 w_i = 1, \qquad w_i \ge 0,$$
+donde $m = w^\top\hat\mu$ es la rentabilidad esperada de la cartera y $v = w^\top\hat\Sigma w$ su varianza. La utilidad equilibra ambas: el término de la media empuja hacia los activos con mayor rentabilidad prevista y el de la varianza penaliza el riesgo y favorece la diversificación.
+
+## Inciso 1: media-varianza
+
+Se maximiza $U_{MV} = m - \frac{30}{2}v$. El objetivo es cuadrático y las restricciones son lineales, por lo que se trata de un problema de programación cuadrática convexa, con solución única. Se resuelve con la función `solve.QP` del paquete `quadprog`, reescribiéndolo como la minimización de $-\hat\mu^\top w + \tfrac12 w^\top(30\hat\Sigma)w$. Se añade un término muy pequeño a la diagonal de la matriz para garantizar que sea definida positiva, como exige el algoritmo.
+
+## Inciso 2: logarítmica penalizada
+
+Se maximiza $U_{Log} = \log(1+m) - \dfrac{30\,v}{2(1+m)^2}$. Esta utilidad ya no es cuadrática, por lo que se usa un optimizador no lineal con restricciones: [PENDIENTE: confirmar el método, por ejemplo `solnl` del paquete `NlcOptim`, y desde qué punto se arranca].
+
+Como los rendimientos diarios son pequeños, $\log(1+m)\approx m$ y $(1+m)^2\approx 1$, de modo que esta utilidad es muy parecida a la media-varianza y se esperan pesos muy similares en ambos incisos.
+
+## Inciso 3: rentabilidad
+
+[PENDIENTE: qué utilidad se ha elegido y por qué. Por ejemplo, media-varianza con una aversión al riesgo $\gamma$ menor que 30, o el criterio de Kelly ($\gamma = 1$), que maximiza el crecimiento esperado de la riqueza, que es lo que se evalúa en este inciso. Explicar cómo se eligió el valor de los parámetros (probando varios en validación) y por qué no se usa $\gamma = 0$: concentraría todo el capital en un solo activo y el resultado dependería por completo de acertar la predicción.]
+
+[FIGURA: rentabilidad acumulada en validación según $\gamma$, para justificar el valor elegido.]
+
+[FIGURA: evolución diaria de los pesos de cada cartera (barras apiladas, un color por activo).]
+
+[PENDIENTE: comentar qué activos reciben más peso y por qué (por ejemplo, poco peso en X4 por su alta varianza; X5 ayuda a diversificar por su baja correlación con el resto).]
+
+# Resultados en validación
+
+[FIGURA: tabla con la rentabilidad acumulada, la desviación típica diaria y la caída máxima de cada estrategia (MV, Log, inciso 3 y pesos iguales).]
+
+[FIGURA: evolución de la riqueza acumulada (valor inicial 1) de cada estrategia.]
+
+[PENDIENTE: interpretar los resultados. Qué estrategia obtiene más rentabilidad, si las carteras optimizadas tienen menos riesgo que los pesos iguales y cómo se refleja la elección de la utilidad del inciso 3.]
+
+# Conclusiones
+
+[PENDIENTE: 3-4 frases. Por ejemplo:
+
+- La dependencia temporal de las series permite predecir las medias mejor que con la media histórica.
+- La optimización reduce el riesgo frente a repartir el capital a partes iguales.
+- Limitaciones: X4 es difícil de predecir, la covarianza estimada con 50 días es ruidosa y la validación se basa en solo 120 días.
+- Mejoras posibles: modelos GARCH para la volatilidad de X4, encoger las medias predichas hacia la media histórica o modelos multivariantes (VAR).]
