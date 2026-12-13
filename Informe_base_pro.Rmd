@@ -1,0 +1,435 @@
+---
+title: "Predicción y optimización de carteras"
+author: Francisco Jiménez Jiménez, Sara Marquínez Díaz, Carla Ortega Fernández, Alejandra
+  Vinjoy Lliso
+date: "Diciembre 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+  word_document: default
+geometry:
+  - a4paper
+  - margin=2cm
+fontsize: 10pt
+header-includes:
+  - \usepackage[most]{tcolorbox}
+  - \newtcolorbox{definicion}[1][]{colback=blue!5,colframe=blue!60!black,fonttitle=\bfseries,title=#1,breakable}
+  - \newtcolorbox{idea}[1][]{colback=green!5,colframe=green!45!black,fonttitle=\bfseries,title=#1,breakable}
+  - \newtcolorbox{cuidado}[1][]{colback=red!5,colframe=red!60!black,fonttitle=\bfseries,title=#1,breakable}
+  - \usepackage{booktabs}
+  - \usepackage{makecell}
+  - \usepackage{float}
+  - \floatplacement{figure}{!htbp}
+  - \floatplacement{table}{!htbp}
+  - \renewcommand{\topfraction}{0.9}
+  - \renewcommand{\bottomfraction}{0.8}
+  - \renewcommand{\textfraction}{0.07}
+  - \renewcommand{\floatpagefraction}{0.85}
+  - \usetikzlibrary{arrows.meta,positioning}
+  - \usepackage{caption}
+  - \captionsetup{font=small,labelfont=bf,skip=3pt}
+  - \renewcommand{\figurename}{Figura}
+  - \renewcommand{\tablename}{Tabla}
+  - \setlength{\textfloatsep}{6pt plus 2pt}
+  - \setlength{\intextsep}{6pt plus 2pt}
+  - \usepackage{titlesec}
+  - \titleformat*{\section}{\large\bfseries}
+  - \titleformat*{\subsection}{\normalsize\bfseries}
+  - \titlespacing*{\section}{0pt}{1.6ex plus 0.4ex}{0.7ex}
+  - \titlespacing*{\subsection}{0pt}{1.2ex plus 0.3ex}{0.5ex}
+  - \usepackage{enumitem}
+  - \setlist{itemsep=1pt,topsep=2pt,parsep=0pt}
+  - \usepackage{titling}
+  - \setlength{\droptitle}{-1.8cm}
+  - \pretitle{\begin{center}\LARGE}
+  - \posttitle{\par\end{center}\vspace{-0.6em}}
+  - \preauthor{\begin{center}\normalsize}
+  - \postauthor{\par\end{center}\vspace{-0.8em}}
+  - \predate{\begin{center}\small}
+  - \postdate{\par\end{center}\vspace{-1.2em}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.pos = "!htbp", out.width = "100%")
+
+# Funciones del equipo: las mismas que se entregan, para que el informe
+# describa exactamente lo que hace el código.
+source("eval_funcs.R")       # Umv, Ulog, getPred_ts, getAlpha_ts, métricas
+source("funciones_dummy.R")  # getPred, getAlphaMV, getAlphaLog, utilidadU, getAlphaU
+library(fGarch)              # solo para comparar con el GARCH (Correccion_X4)
+
+datos      <- read.csv("stock_returns_train.csv")
+activos    <- paste0("X", 1:5)
+X          <- as.matrix(datos[, activos])
+ajuste     <- X[1:258, ]       # bloque de ajuste
+validacion <- X[259:378, ]     # bloque de validación
+n_val      <- nrow(validacion)
+
+# Un color fijo por activo y por estrategia en todas las figuras
+col_act <- c(X1 = "#257de0", X2 = "#f47230", X3 = "#00b894", X4 = "#f2a600", X5 = "#ee7fac")
+col_est <- c(MV = "#6a4ce2", Log = "#008a17", U = "#ec4647", Iguales = "#8c8c8c")
+lty_est <- c(MV = 1, Log = 2, U = 1, Iguales = 1)
+nom_est <- c(MV = "MV (inciso 1)", Log = "Log (inciso 2)",
+             U = "U (inciso 3)", Iguales = "Pesos iguales")
+
+# Formato numérico en español (coma decimal)
+num <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",")
+pct <- function(x, d = 1) paste0(num(100 * x, d), " %")
+
+# Tablas en LaTeX con cabeceras en dos líneas y letra algo menor
+tabla_latex <- function(df, cabecera, caption, align) {
+  df[] <- lapply(df, function(x) gsub("%", "\\\\%", x))
+  rownames(df) <- gsub("%", "\\\\%", rownames(df))
+  out <- knitr::kable(df, format = "latex", booktabs = TRUE, escape = FALSE,
+                      col.names = cabecera, align = align, caption = caption)
+  structure(sub("\\centering", "\\centering\\small", out, fixed = TRUE),
+            format = "latex", class = "knitr_kable")
+}
+
+# Leyenda común debajo (o encima) de una figura con varios paneles
+leyenda_comun <- function(posicion, ...) {
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+  plot(0, 0, type = "n", bty = "n", xaxt = "n", yaxt = "n")
+  legend(posicion, horiz = TRUE, bty = "n", cex = 0.8, ...)
+}
+
+# Las celdas pesadas se guardan en caché y se recalculan si cambia el código
+huella <- tools::md5sum(c("funciones_dummy.R", "eval_funcs.R"))
+```
+
+```{r prediccion, cache=TRUE, cache.extra=huella}
+# Predicción día a día en validación con el getPred entregado
+pred <- getPred_ts(ajuste, validacion, getPred)
+met  <- getPredMetrics(ajuste, validacion, pred)
+mejora <- 1 - met$RMSE / met$RMSE_media_train
+```
+
+```{r covarianzas, cache=TRUE, cache.extra=huella, dependson="prediccion"}
+# Comparación de estimadores de la covarianza (reciclado de Correccion_X4.Rmd)
+ordenes     <- c(1, 1, 3, 1, 1)
+mu_preds    <- pred$mu_hat
+Sigma_win50 <- lapply(1:n_val, function(t) pred$Sigma_hat[, , t])  # la de getPred
+Sigma_total <- vector("list", n_val)
+Sigma_garch <- vector("list", n_val)
+
+for (t in 1:n_val) {
+  datos_disp <- rbind(ajuste, validacion[seq_len(t - 1), , drop = FALSE])
+  residuos <- sapply(1:5, function(j)
+    residuals(arima(datos_disp[, j], order = c(ordenes[j], 0, 0), method = "ML")))
+
+  # Opción 1: covarianza de todos los residuos acumulados
+  Sigma_total[[t]] <- cov(residuos)
+
+  # Opción 3: GARCH(1,1) en X4 + correlaciones de los residuos
+  sds <- apply(residuos, 2, sd)
+  fit_g <- tryCatch(suppressWarnings(garchFit(~ garch(1, 1), data = residuos[, 4],
+                                              trace = FALSE)), error = function(e) NULL)
+  if (!is.null(fit_g)) {
+    sd_g <- as.numeric(predict(fit_g, n.ahead = 1)$standardDeviation[1])
+    if (is.finite(sd_g) && sd_g > 0) sds[4] <- sd_g
+  }
+  S_g <- diag(sds) %*% cor(residuos) %*% diag(sds)
+  Sigma_garch[[t]] <- (S_g + t(S_g)) / 2
+}
+
+metodos_cov <- list("Toda la muestra"    = Sigma_total,
+                    "Ventana de 50 días" = Sigma_win50,
+                    "GARCH(1,1) en X4"   = Sigma_garch)
+
+evaluar_cov <- function(lista_Sigma) {
+  loglik <- 0
+  z4 <- numeric(n_val)
+  for (t in 1:n_val) {
+    S_t <- lista_Sigma[[t]]
+    err <- validacion[t, ] - mu_preds[t, ]
+    loglik <- loglik - 0.5 * (5 * log(2 * pi) +
+              as.numeric(determinant(S_t, logarithm = TRUE)$modulus) +
+              drop(t(err) %*% solve(S_t, err)))
+    z4[t] <- err[4] / sqrt(S_t[4, 4])
+  }
+  # Carteras MV e inciso 3 construidas con cada covarianza
+  w_mv <- t(sapply(1:n_val, function(t) getAlphaMV(mu_preds[t, ], lista_Sigma[[t]])))
+  w_u  <- t(sapply(1:n_val, function(t) getAlphaU(mu_preds[t, ], lista_Sigma[[t]])))
+  r_mv <- rowSums(w_mv * validacion)
+  r_u  <- rowSums(w_u * validacion)
+  c(loglik = loglik, cob_X4 = mean(abs(z4) <= qnorm(0.975)), var_z4 = var(z4),
+    u_mv = mean(r_mv) - 15 * var(r_mv), ret_u = prod(1 + r_u) - 1)
+}
+tabla_cov <- t(sapply(metodos_cov, evaluar_cov))
+```
+
+```{r carteras, cache=TRUE, cache.extra=huella, dependson="prediccion"}
+# Carteras de los tres incisos y referencia de pesos iguales
+optimizadores <- list(MV = getAlphaMV, Log = getAlphaLog, U = getAlphaU,
+                      Iguales = getAlphaEqual)
+pesos   <- lapply(optimizadores, function(f) getAlpha_ts(pred$mu_hat, pred$Sigma_hat, f))
+ret     <- sapply(pesos, function(w) rowSums(w * validacion))
+riqueza <- apply(ret, 2, function(r) c(1, cumprod(1 + r)))
+resumen <- t(apply(ret, 2, resumenEstrategia))
+act_ef  <- sapply(pesos, function(w) mean(1 / rowSums(w^2)))  # nº efectivo de activos
+peso_medio   <- t(sapply(pesos, colMeans))
+dias_bajista <- sum(apply(pred$mu_hat, 1, max) <= 0)
+dif_mv_log   <- max(abs(pesos$MV - pesos$Log))
+bh_X4        <- prod(1 + validacion[, 4]) - 1
+```
+
+```{r rejilla, cache=TRUE, cache.extra=huella, dependson="prediccion"}
+# Barrido de los parámetros de utilidadU (gamma y freno sobre X4) en validación.
+# resolver_cartera es el optimizador de Correccion_X4.Rmd (mismo solnl que getAlphaU).
+# Es la celda más lenta: solo se ejecuta la primera vez (caché).
+resolver_cartera <- function(fn_utilidad, mu, Sigma) {
+  objective <- function(a) -fn_utilidad(a, mu, Sigma)
+  sol <- tryCatch(solnl(X = rep(0.2, 5), objfun = objective,
+                        A = rbind(-diag(5), diag(5)), B = c(rep(0, 5), rep(1, 5)),
+                        Aeq = matrix(1, nrow = 1, ncol = 5), Beq = 1),
+                  error = function(e) NULL)
+  if (is.null(sol)) return(rep(0.2, 5))
+  w <- pmax(as.vector(sol$par), 0)
+  w / sum(w)
+}
+
+# Misma forma que utilidadU, con gamma y kappa como parámetros
+utilidad_param <- function(gamma, kappa, gamma_bajista = 25) {
+  function(w, mu, Sigma) {
+    m <- sum(w * mu)
+    v <- drop(crossprod(w, Sigma %*% w))
+    if (max(mu) > 0) 1000 * (m - 0.5 * gamma * v - kappa * (w[4]^2) * Sigma[4, 4])
+    else             1000 * (m - 0.5 * gamma_bajista * v)
+  }
+}
+
+gammas  <- c(0, 1, 2, 4, 6, 8, 10, 15, 30)
+kappas  <- c(0, 2, 4, 6, 8)
+rejilla <- expand.grid(gamma = gammas, kappa = kappas)
+res_rejilla <- t(sapply(seq_len(nrow(rejilla)), function(i) {
+  f <- utilidad_param(rejilla$gamma[i], rejilla$kappa[i])
+  w <- t(sapply(1:n_val, function(t)
+    resolver_cartera(f, pred$mu_hat[t, ], pred$Sigma_hat[, , t])))
+  r <- rowSums(w * validacion)
+  c(ret = prod(1 + r) - 1, dd = resumenEstrategia(r)[["max_drawdown"]])
+}))
+mat_ret <- matrix(res_rejilla[, "ret"], length(gammas), length(kappas))
+mat_dd  <- matrix(res_rejilla[, "dd"],  length(gammas), length(kappas))
+celda   <- function(M, g, k) M[gammas == g, kappas == k]
+```
+
+# Planteamiento
+
+El objetivo del proyecto es construir una estrategia de inversión diaria sobre cinco activos (X1 a X5). Cada día, antes de observar los rendimientos, se toman dos decisiones:
+
+1.  **Predicción** (`getPred`): se estiman la media $\hat\mu$ (vector de cinco componentes) y la matriz de covarianzas $\hat\Sigma$ ($5\times5$) de los rendimientos del día siguiente, usando solo la información disponible hasta ese momento.
+2.  **Optimización** (`getAlphaMV`, `getAlphaLog`, `getAlphaU`): a partir de $\hat\mu$ y $\hat\Sigma$ se eligen unos pesos $w$ no negativos que suman uno, maximizando una utilidad que equilibra rentabilidad esperada y riesgo.
+
+La misma función de predicción se comparte en los tres incisos; solo cambia el criterio de optimización. Para tomar y validar las decisiones, los modelos se ajustan con las 258 primeras observaciones y se evalúan en las 120 siguientes, prediciendo un día cada vez y añadiendo cada día observado a los datos disponibles, igual que se hará en el periodo de prueba (Figura 1). Todas las cifras del informe se calculan con las funciones entregadas.
+
+```{=latex}
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[
+  caja/.style={draw=black!60, rounded corners=2pt, fill=blue!4, align=center,
+               font=\scriptsize, minimum height=10mm, inner sep=3pt},
+  flecha/.style={-{Stealth[length=1.8mm]}, thick, black!70}]
+\node[caja] (d) {Datos hasta $t-1$\\(258 + días ya vistos)};
+\node[caja, right=6mm of d] (p) {\texttt{getPred}\\AR($p$) por activo\\+ covarianza de residuos};
+\node[caja, right=6mm of p] (m) {$\hat\mu_t,\ \hat\Sigma_t$};
+\node[caja, right=6mm of m] (a) {\texttt{getAlphaMV / Log / U}\\$\max_w U(w)$\\$w_i\ge0,\ \sum_i w_i=1$};
+\node[caja, right=6mm of a] (r) {Se observa $r_t$\\riqueza $\times\,(1+w_t^\top r_t)$};
+\draw[flecha] (d) -- (p);
+\draw[flecha] (p) -- (m);
+\draw[flecha] (m) -- (a);
+\draw[flecha] (a) -- node[above, font=\scriptsize] {$w_t$} (r);
+\draw[flecha] (r.south) -- ++(0,-3.5mm) -| node[pos=0.25, below, font=\scriptsize]
+  {se añade $r_t$ a los datos y se pasa al día $t+1$} (d.south);
+\end{tikzpicture}
+\caption{Proceso diario de decisión, idéntico en validación y en el periodo de prueba.}
+\end{figure}
+```
+
+# Predicción de las medias
+
+**Análisis de las series.** Los rendimientos de los cinco activos fluctúan alrededor de cero, sin tendencia ni estacionalidad, y el contraste ADF rechaza la raíz unitaria en todos ellos, por lo que se tratan como estacionarios (sin diferenciar). Difieren sobre todo en escala: X1, X2 y X5 tienen una desviación típica diaria cercana al 1 %, X3 alrededor del 1,4 % y X4 del 5,2 %. El contraste de Ljung–Box rechaza con claridad que las series sean ruido blanco en los cinco activos, por lo que su media condicional puede predecirse a partir del pasado y tiene sentido usar modelos de series temporales en lugar de la media histórica.
+
+**Modelo elegido.** Se ajusta un modelo autorregresivo AR($p$) a cada activo, con órdenes $(1, 1, 3, 1, 1)$, y se reajusta cada día por máxima verosimilitud con todos los datos disponibles. La elección se justifica así:
+
+- La PACF presenta una única barra clara en el retardo 1 para X1, X2, X4 y X5, y en el retardo 2 para X3.
+- Los criterios AIC y BIC eligen un AR(1) para X1, X2, X4 y X5. En X3, AR(2) y AR(3) son casi equivalentes, pero se elige AR(3) porque el AR(2) deja autocorrelación en los residuos.
+- Los residuos de los modelos elegidos no presentan autocorrelación significativa (Ljung–Box).
+- Para X4, el activo más difícil de predecir, se compararon los modelos más frecuentes propuestos por `auto.arima` (ARIMA(1,1,1), (2,0,3) y (0,1,3)) con el AR(1). Sus errores de predicción fueron prácticamente iguales, por lo que se mantuvo el AR(1) por sencillez.
+
+```{r tabla-medias}
+tab1 <- data.frame(rbind(
+  "RMSE del AR (%)"                 = num(100 * met$RMSE, 2),
+  "RMSE de la media histórica (%)"  = num(100 * met$RMSE_media_train, 2),
+  "Reducción del error"             = pct(mejora, 0),
+  "Cobertura del intervalo al 95 %" = pct(met$cobertura_95, 0)), check.names = FALSE)
+tabla_latex(tab1, activos, align = "rrrrr",
+            caption = "Error de predicción a un día en los 120 días de validación.")
+```
+
+```{r fig-medias, fig.width=7.2, fig.height=2.2, fig.cap="Rendimiento observado y predicción a un día con la banda $\\hat\\mu\\pm2\\hat\\sigma$ en validación. Las cruces marcan los días que caen fuera de la banda."}
+par(mfrow = c(1, 2), mar = c(3, 3.4, 1.4, 0.5), mgp = c(1.9, 0.5, 0), cex = 0.75,
+    oma = c(1.1, 0, 0, 0))
+for (i in c(2, 4)) {
+  media_pred <- 100 * pred$mu_hat[, i]
+  sd_pred    <- 100 * sqrt(pred$Sigma_hat[i, i, ])
+  lim_sup <- media_pred + 2 * sd_pred
+  lim_inf <- media_pred - 2 * sd_pred
+  real    <- 100 * validacion[, i]
+  fuera   <- real > lim_sup | real < lim_inf
+  plot(real, type = "n", ylim = range(real, lim_sup, lim_inf), las = 1,
+       xlab = "Día de validación", ylab = "Rendimiento (%)", main = paste("Activo", activos[i]))
+  polygon(c(1:n_val, n_val:1), c(lim_sup, rev(lim_inf)),
+          col = adjustcolor(col_act[i], 0.2), border = NA)
+  lines(real, col = "grey30", lwd = 1.2)
+  lines(media_pred, col = col_act[i], lwd = 2)
+  points(which(fuera), real[fuera], pch = 4, cex = 0.8, lwd = 1.5)
+}
+leyenda_comun("bottom",
+  legend = c(expression("Real"), expression("Predicción"),
+             expression(hat(mu) %+-% 2 * hat(sigma)), expression("Fuera de banda")),
+  col = c("grey30", "grey55", "grey80", "black"), lwd = c(1.2, 2, 8, NA),
+  pch = c(NA, NA, NA, 4))
+```
+
+El AR reduce el error de la media histórica en todos los activos (Tabla 1): entre un `r pct(min(mejora[-4]), 0)` y un `r pct(max(mejora), 0)` en X1, X2, X3 y X5, pero solo un `r pct(mejora[4], 0)` en X4. En X2 la predicción sigue de cerca las rachas de la serie. En X4 el error es unas `r num(met$RMSE[4] / mean(met$RMSE[-4]), 0)` veces mayor porque su volatilidad es de ese orden, su dependencia en el retardo 1 es más débil y, además, en validación cayó de forma continuada (perdió un `r pct(-bh_X4, 0)`), algo que el AR solo recoge con retraso. La cobertura al 95 % es correcta en X1, X2 y X5, pero en X4 baja al `r pct(met$cobertura_95[4], 0)`: **el riesgo de X4 se infravalora**, lo que se tiene en cuenta en el inciso 3.
+
+# Predicción de la covarianza
+
+La matriz de covarianzas se estima a partir de los **residuos** de los modelos AR, ya que el riesgo relevante para la cartera es la parte del rendimiento que el modelo no es capaz de predecir. Se utilizan los residuos de los **últimos 50 días** (ventana móvil), para que la estimación se adapte a los cambios de volatilidad. Esto es especialmente importante en X4, cuyos residuos al cuadrado muestran rachas de volatilidad (autocorrelación significativa en varios retardos).
+
+En validación se compararon tres alternativas (Tabla 2 y Figura 3): todos los residuos acumulados, la ventana de 50 días y un GARCH(1,1) para la varianza de X4 combinado con las correlaciones de los residuos, valorando tanto la calidad estadística como el efecto en las carteras.
+
+```{r tabla-cov}
+tab2 <- data.frame(
+  num(tabla_cov[, "loglik"], 1), pct(tabla_cov[, "cob_X4"], 0), num(tabla_cov[, "var_z4"], 2),
+  num(1000 * tabla_cov[, "u_mv"], 2), pct(tabla_cov[, "ret_u"], 0),
+  row.names = rownames(tabla_cov))
+tabla_latex(tab2,
+  cabecera = c("\\makecell{Log-\\\\verosimilitud}", "\\makecell{Cobertura\\\\95\\,\\% en X4}",
+               "\\makecell{Var. error\\\\estandarizado X4}", "\\makecell{Utilidad MV\\\\realizada ($\\times10^3$)}",
+               "\\makecell{Rent. acumulada\\\\inciso 3}"),
+  align = "rrrrr",
+  caption = "Estimadores de la covarianza en validación. La varianza del error estandarizado debería valer 1; la utilidad MV realizada es media $-\\,15\\,\\times$ varianza de los rendimientos diarios de la cartera MV.")
+```
+
+```{r fig-cov, fig.width=7.2, fig.height=1.85, fig.cap="X4: error absoluto de predicción (barras grises) y umbral $2\\hat\\sigma$ de cada estimador. Las barras que superan la línea son fallos del intervalo."}
+par(mar = c(3, 3.4, 0.3, 0.5), mgp = c(1.9, 0.5, 0), cex = 0.75, oma = c(0, 0, 1, 0))
+err4 <- 100 * abs(validacion[, 4] - mu_preds[, 4])
+umb4 <- 2 * 100 * sapply(metodos_cov, function(L) sapply(L, function(S) sqrt(S[4, 4])))
+col_cov <- c("grey45", "#0e3d7e", "#c2410c")
+plot(err4, type = "h", lwd = 2.5, col = "grey78", las = 1, ylim = c(0, max(err4, umb4)),
+     xlab = "Día de validación", ylab = "X4 (%)")
+matlines(umb4, lty = c(3, 1, 2), lwd = 2, col = col_cov)
+leyenda_comun("top", legend = c("|error|", colnames(umb4)), col = c("grey78", col_cov),
+              lty = c(1, 3, 1, 2), lwd = c(5, 2, 2, 2))
+```
+
+El GARCH es el que mejor describe el riesgo de X4 (mayor log-verosimilitud y varianza del error estandarizado más cercana a 1), mientras que la covarianza con toda la muestra apenas reacciona cuando la volatilidad de X4 sube al final del periodo. Sin embargo, en las carteras la ventana de 50 días y el GARCH quedan prácticamente empatados en utilidad MV realizada (`r num(1000*tabla_cov[2,"u_mv"])` frente a `r num(1000*tabla_cov[3,"u_mv"])`, muy por encima de `r num(1000*tabla_cov[1,"u_mv"])`), y la ventana da la mayor rentabilidad en el inciso 3. Se elige la **ventana de 50 días** porque se adapta a los cambios de volatilidad de los cinco activos (no solo de X4), no necesita un segundo modelo cuyo ajuste diario da problemas numéricos algunos días y produce carteras iguales o mejores. Su punto débil es que estima 15 parámetros con solo 50 datos, de ahí su menor log-verosimilitud.
+
+# Optimización de las carteras
+
+En los tres incisos, cada día se resuelve el problema $$\max_{w}\; U(w) \quad \text{sujeto a} \quad \sum_{i=1}^5 w_i = 1, \qquad 0 \le w_i \le 1,$$ donde $m = w^\top\hat\mu$ es la rentabilidad esperada de la cartera y $v = w^\top\hat\Sigma w$ su varianza. El término de la media empuja hacia los activos con mayor rentabilidad prevista y el de la varianza penaliza el riesgo y favorece la diversificación. Los tres problemas se resuelven con `solnl` (paquete `NlcOptim`), un método de programación cuadrática secuencial para objetivos no lineales con restricciones lineales: la suma de pesos entra como igualdad y los límites $0\le w_i\le1$ como desigualdades. Al terminar, los negativos minúsculos debidos al redondeo se ponen a cero y se renormaliza para que los pesos sumen exactamente uno.
+
+## Inciso 1: media-varianza
+
+Se maximiza $U_{MV} = m - \frac{30}{2}v$. El objetivo es cuadrático y cóncavo y las restricciones son lineales, así que el problema es convexo y tiene un único óptimo: cualquier método local llega a él. Por eso basta con arrancar `solnl` una vez, desde los pesos iguales.
+
+## Inciso 2: logarítmica penalizada
+
+Se maximiza $U_{Log} = \log(1+m) - \dfrac{30\,v}{2(1+m)^2}$. Ya no es cuadrática ni está garantizado que sea cóncava, así que, por prudencia, `solnl` se lanza desde 11 puntos de partida (pesos iguales, un 70 % en cada activo y el 100 % en cada activo), se descartan las ejecuciones que fallan y se elige la cartera de mayor $U_{Log}$. Como los rendimientos diarios son pequeños, $\log(1+m)\approx m$ y $(1+m)^2\approx 1$, y esta utilidad es casi igual a la media-varianza: en validación, los pesos de ambas carteras nunca difieren en más de `r num(100*dif_mv_log, 1)` puntos porcentuales.
+
+## Inciso 3: rentabilidad
+
+Este inciso se puntúa por la rentabilidad acumulada realizada, así que buscamos una cartera más agresiva que la de $\gamma=30$, pero sin apostarlo todo a una predicción que puede fallar.
+
+```{=latex}
+\begin{idea}[Utilidad elegida (\texttt{utilidadU})]
+```
+
+$$U(w)=1000\cdot\begin{cases} m - \dfrac{4}{2}\,v - 4\,w_4^2\,\hat\Sigma_{44} & \text{si algún activo tiene } \hat\mu_i>0 \quad\text{(régimen alcista)},\\[6pt] m-\dfrac{25}{2}\,v & \text{si todos tienen } \hat\mu_i\le 0 \quad\text{(régimen bajista)}.\end{cases}$$
+
+```{=latex}
+\end{idea}
+```
+
+- **Aversión al riesgo baja ($\gamma=4$).** Con $\gamma=30$ la penalización por varianza frena la apuesta por el activo con mejor predicción; bajarla deja que mande la media, que es lo que se premia aquí.
+- **Freno extra a X4 ($\kappa=4$).** X4 es el activo más volátil y peor predicho, y su riesgo está infravalorado (Tabla 1). El término $4\,w_4^2\hat\Sigma_{44}$ hace que su varianza propia cuente el triple que en la parte de media-varianza.
+- **Régimen bajista ($\gamma=25$).** Si ningún activo tiene media prevista positiva no hay nada que ganar apostando, y la cartera se acerca a la de mínima varianza para perder lo menos posible. En validación pasó en `r dias_bajista` de 120 días, así que aquí pesa poco, pero protege si el periodo de prueba es bajista.
+- **No se usa $\gamma=0$:** concentraría siempre todo el capital en un activo, y en validación apenas da más rentabilidad pero sí caídas mayores (Figura 4). El factor 1000 solo reescala el objetivo para que el optimizador trabaje con números razonables, sin cambiar la solución. Como en el inciso 1, el problema es convexo en cada régimen y `solnl` arranca una vez desde los pesos iguales.
+
+```{r fig-rejilla, fig.width=7.2, fig.height=2.15, fig.cap="Validación de \\texttt{utilidadU} para distintos valores de $\\gamma$ y del freno $\\kappa$ sobre X4. El recuadro negro marca la combinación elegida ($\\gamma=4$, $\\kappa=4$)."}
+par(mfrow = c(1, 2), mar = c(3, 3.2, 1.4, 0.4), mgp = c(1.8, 0.4, 0), cex = 0.75)
+pinta_rejilla <- function(M, colores, titulo, d) {
+  image(seq_along(gammas), seq_along(kappas), M, col = colores(40), axes = FALSE,
+        xlab = expression(gamma ~ "(aversión al riesgo)"), ylab = expression(kappa ~ "(freno X4)"),
+        main = titulo)
+  axis(1, at = seq_along(gammas), labels = gammas, tick = FALSE)
+  axis(2, at = seq_along(kappas), labels = kappas, tick = FALSE, las = 1)
+  oscuro <- (M - min(M)) / diff(range(M)) > 0.55
+  text(rep(seq_along(gammas), length(kappas)), rep(seq_along(kappas), each = length(gammas)),
+       num(100 * M, d), cex = 0.68, col = ifelse(oscuro, "white", "grey10"))
+  ig <- which(gammas == 4); ik <- which(kappas == 4)
+  rect(ig - 0.5, ik - 0.5, ig + 0.5, ik + 0.5, lwd = 2.5, border = "black")
+}
+pinta_rejilla(mat_ret, colorRampPalette(c("#eef5fd", "#0e3d7e")), "Rentabilidad acumulada (%)", 0)
+pinta_rejilla(mat_dd,  colorRampPalette(c("#fff4ec", "#9a3412")), "Caída máxima (%)", 1)
+```
+
+Con $\gamma$ entre 1 y 6 y un freno moderado, la rentabilidad se mantiene en una meseta alta (en torno al `r pct(celda(mat_ret,4,4),0)`), mientras que a partir de $\gamma=10$ cae rápido, hasta el `r pct(celda(mat_ret,30,4),0)` con $\gamma=30$. El freno sobre X4 no resta rentabilidad y reduce mucho las caídas: con $\gamma=4$, pasar de $\kappa=0$ a $\kappa=4$ baja la caída máxima del `r pct(celda(mat_dd,4,0))` al `r pct(celda(mat_dd,4,4))`; con $\kappa\ge6$ la caída apenas mejora y la rentabilidad baja. Se eligió un punto en mitad de la meseta, no la celda con el máximo exacto, para no ajustar la utilidad a la suerte de estos 120 días.
+
+```{r fig-pesos, fig.width=7.2, fig.height=1.85, fig.cap="Pesos diarios de cada cartera en validación (un color por activo)."}
+par(mfrow = c(1, 3), mar = c(2.6, 3, 1.4, 0.3), mgp = c(1.7, 0.4, 0), cex = 0.72,
+    oma = c(1.2, 0, 0, 0))
+for (k in c("MV", "Log", "U")) {
+  barplot(t(pesos[[k]]) * 100, col = col_act, border = NA, space = 0, las = 1,
+          ylab = "Peso (%)", main = nom_est[k], xlab = "Día de validación")
+  axis(1, at = c(0, 30, 60, 90, 120))
+}
+leyenda_comun("bottom", legend = activos, fill = col_act, border = NA)
+```
+
+**Pesos obtenidos.** Las tres carteras concentran casi todo el capital en uno o dos activos cada día (número efectivo de activos, $1/\sum_i w_i^2$, de `r num(act_ef["MV"])` en MV y `r num(act_ef["U"])` en U) y van rotando entre X1, X2, X3 y X5 (Figura 5). Las diferencias entre las medias previstas son grandes frente a la penalización por riesgo, así que compensa ir al activo con mejor predicción. X4 casi no recibe peso en MV y Log (`r pct(peso_medio["MV",4])` de media) por su alta varianza; el inciso 3 le da algo más (`r pct(peso_medio["U",4])`) cuando su señal es muy fuerte.
+
+# Resultados en validación
+
+```{r tabla-resultados}
+tab3 <- data.frame(
+  pct(resumen[, "rendimiento_acumulado"], 1), pct(resumen[, "media"], 2),
+  pct(resumen[, "desviacion"], 2), pct(resumen[, "max_drawdown"], 1),
+  num(act_ef, 2), pct(peso_medio[, 4], 1),
+  row.names = nom_est[rownames(resumen)])
+tabla_latex(tab3,
+  cabecera = c("\\makecell{Rentabilidad\\\\acumulada}", "\\makecell{Media\\\\diaria}",
+               "\\makecell{Desv. típica\\\\diaria}", "\\makecell{Caída\\\\máxima}",
+               "\\makecell{Activos\\\\efectivos}", "\\makecell{Peso medio\\\\en X4}"),
+  align = "rrrrrr", caption = "Resultados de cada estrategia en los 120 días de validación.")
+```
+
+```{r fig-riqueza, fig.width=7.2, fig.height=2.1, fig.cap="Evolución de la riqueza (valor inicial 1) y caída desde el máximo previo de cada estrategia en validación."}
+par(mfrow = c(1, 2), mar = c(3, 3.4, 1.4, 0.5), mgp = c(1.9, 0.5, 0), cex = 0.75)
+matplot(0:n_val, riqueza, type = "l", lty = lty_est, lwd = 2, col = col_est, las = 1,
+        xlab = "Día de validación", ylab = "Riqueza", main = "Riqueza acumulada")
+abline(h = 1, lty = 3, col = "grey50")
+legend("topleft", legend = nom_est, col = col_est, lty = lty_est, lwd = 2,
+       bty = "n", cex = 0.8)
+caidas <- apply(riqueza, 2, function(eq) 100 * (eq - cummax(eq)) / cummax(eq))
+matplot(0:n_val, caidas, type = "l", lty = lty_est, lwd = 2, col = col_est, las = 1,
+        xlab = "Día de validación", ylab = "Caída desde el máximo (%)", main = "Caídas")
+abline(h = 0, lty = 3, col = "grey50")
+```
+
+Las tres carteras optimizadas ganan con claridad a los pesos iguales, que pierden un `r pct(-resumen["Iguales","rendimiento_acumulado"], 0)` sobre todo por tener siempre un 20 % en X4 mientras caía. MV y Log son casi idénticas (`r pct(resumen["MV","rendimiento_acumulado"],0)` y `r pct(resumen["Log","rendimiento_acumulado"],0)`), con menos volatilidad diaria que los pesos iguales (`r pct(resumen["MV","desviacion"],2)` frente a `r pct(resumen["Iguales","desviacion"],2)`) y una caída máxima de solo el `r pct(resumen["MV","max_drawdown"])`. La cartera del inciso 3 logra la mayor rentabilidad (`r pct(resumen["U","rendimiento_acumulado"],0)`) a cambio de más volatilidad y una caída máxima algo mayor (`r pct(resumen["U","max_drawdown"])`). En los incisos 1 y 2 la nota usa la utilidad con los momentos verdaderos del simulador, que no conocemos: la rentabilidad realizada es solo una aproximación.
+
+# Conclusiones
+
+La dependencia temporal de las series permite predecir las medias mejor que la media histórica (hasta un `r pct(max(mejora),0)` menos de error), y esa información es la que mueve las carteras: cada día se concentra el capital en el activo más prometedor y se evita X4. Las carteras optimizadas tienen menos riesgo que el reparto a partes iguales y, en validación, multiplican la riqueza en lugar de perderla. En el inciso 3, una aversión al riesgo baja con un freno sobre X4 da más rentabilidad sin disparar las caídas.
+
+```{=latex}
+\begin{cuidado}[Limitaciones y mejoras]
+```
+X4 es difícil de predecir y su riesgo se infravalora; la covarianza con 50 días es ruidosa, y con solo 120 días de validación los parámetros del inciso 3 pueden no ser los mejores en la prueba. Mejoras posibles: GARCH para X4 dentro de la ventana móvil, encoger las medias predichas hacia la media histórica para concentrar menos, o un modelo VAR que aproveche la relación entre activos.
+```{=latex}
+\end{cuidado}
+```

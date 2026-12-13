@@ -17,12 +17,14 @@ header-includes:
   - \newtcolorbox{cuidado}[1][]{colback=red!5,colframe=red!60!black,fonttitle=\bfseries,title=#1,breakable}
 ---
 
+```{=html}
 <!--
 INFORME BASE (sin código). Máximo 4 páginas.
 - Lo que ya está redactado sale del análisis inicial y del getPred actual: revisadlo.
 - [PENDIENTE: ...] = falta información o resultados.
 - [FIGURA: ...] = sitio reservado para un gráfico o una tabla, para añadir cuando esté todo hecho.
 -->
+```
 
 ```{=latex}
 \begin{definicion}[Definición]
@@ -34,13 +36,12 @@ Ejemplo de como poner cosas a modo latex. Añadir fotos, etc
 \end{definicion}
 ```
 
-
 # Planteamiento
 
 El objetivo del proyecto es construir una estrategia de inversión diaria sobre cinco activos (X1 a X5). Cada día, antes de observar los rendimientos, se toman dos decisiones:
 
-1. **Predicción** (`getPred`): se estiman la media $\hat\mu$ (vector de cinco componentes) y la matriz de covarianzas $\hat\Sigma$ (de $5\times5$) de los rendimientos del día siguiente, usando solo la información disponible hasta ese momento.
-2. **Optimización** (`getAlphaMV`, `getAlphaLog`, `getAlphaU`): a partir de $\hat\mu$ y $\hat\Sigma$ se eligen unos pesos $w$ no negativos que suman uno, maximizando una utilidad que equilibra rentabilidad esperada y riesgo.
+1.  **Predicción** (`getPred`): se estiman la media $\hat\mu$ (vector de cinco componentes) y la matriz de covarianzas $\hat\Sigma$ (de $5\times5$) de los rendimientos del día siguiente, usando solo la información disponible hasta ese momento.
+2.  **Optimización** (`getAlphaMV`, `getAlphaLog`, `getAlphaU`): a partir de $\hat\mu$ y $\hat\Sigma$ se eligen unos pesos $w$ no negativos que suman uno, maximizando una utilidad que equilibra rentabilidad esperada y riesgo.
 
 La misma función de predicción se comparte en los tres incisos; solo cambia el criterio de optimización. Para tomar y validar las decisiones, los modelos se ajustan con las 258 primeras observaciones y se evalúan en las 120 siguientes, prediciendo un día cada vez y añadiendo cada día observado a los datos disponibles, igual que se hará en el periodo de prueba.
 
@@ -71,9 +72,7 @@ La matriz de covarianzas se estima a partir de los **residuos** de los modelos A
 
 # Optimización de las carteras
 
-En los tres incisos, cada día se resuelve el problema
-$$\max_{w}\; U(w) \quad \text{sujeto a} \quad \sum_{i=1}^5 w_i = 1, \qquad w_i \ge 0,$$
-donde $m = w^\top\hat\mu$ es la rentabilidad esperada de la cartera y $v = w^\top\hat\Sigma w$ su varianza. La utilidad equilibra ambas: el término de la media empuja hacia los activos con mayor rentabilidad prevista y el de la varianza penaliza el riesgo y favorece la diversificación.
+En los tres incisos, cada día se resuelve el problema $$\max_{w}\; U(w) \quad \text{sujeto a} \quad \sum_{i=1}^5 w_i = 1, \qquad w_i \ge 0,$$ donde $m = w^\top\hat\mu$ es la rentabilidad esperada de la cartera y $v = w^\top\hat\Sigma w$ su varianza. La utilidad equilibra ambas: el término de la media empuja hacia los activos con mayor rentabilidad prevista y el de la varianza penaliza el riesgo y favorece la diversificación.
 
 ## Inciso 1: media-varianza
 
