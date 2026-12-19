@@ -217,46 +217,12 @@ celda   <- function(M, g, k) M[gammas == g, kappas == k]
 
 # Planteamiento
 
-El objetivo del proyecto es construir una estrategia de inversión diaria sobre cinco activos (X1 a X5). Cada día, antes de observar los rendimientos, se toman dos decisiones:
+El objetivo es diseñar una estrategia de inversión diaria para cinco activos mediante la predicción de sus rendimientos y la optimización de los pesos de cartera. Para ello, se estiman las medias y covarianzas mediante getPred, compartida por tres criterios de optimización: media-varianza (MV), utilidad logarítmica penalizada (Log) y utilidad propia (U). Los modelos se ajustan inicialmente con 258 observaciones y se validan durante las 120 siguientes mediante predicciones sucesivas a un día, incorporando únicamente la información disponible en cada momento. Los pesos son no negativos y suman uno.
 
-1.  **Predicción** (`getPred`): se estiman la media $\hat\mu$ (vector de cinco componentes) y la matriz de covarianzas $\hat\Sigma$ ($5\times5$) de los rendimientos del día siguiente, usando solo la información disponible hasta ese momento.
-2.  **Optimización** (`getAlphaMV`, `getAlphaLog`, `getAlphaU`): a partir de $\hat\mu$ y $\hat\Sigma$ se eligen unos pesos $w$ no negativos que suman uno, maximizando una utilidad que equilibra rentabilidad esperada y riesgo.
-
-La misma función de predicción se comparte en los tres incisos; solo cambia el criterio de optimización. Para tomar y validar las decisiones, los modelos se ajustan con las 258 primeras observaciones y se evalúan en las 120 siguientes, prediciendo un día cada vez y añadiendo cada día observado a los datos disponibles, igual que se hará en el periodo de prueba (Figura 1). Todas las cifras del informe se calculan con las funciones entregadas.
-
-```{=latex}
-\begin{figure}[!htbp]
-\centering
-\begin{tikzpicture}[
-  caja/.style={draw=black!60, rounded corners=2pt, fill=blue!4, align=center,
-               font=\scriptsize, minimum height=10mm, inner sep=3pt},
-  flecha/.style={-{Stealth[length=1.8mm]}, thick, black!70}]
-\node[caja] (d) {Datos hasta $t-1$\\(258 + días ya vistos)};
-\node[caja, right=6mm of d] (p) {\texttt{getPred}\\AR($p$) por activo\\+ covarianza de residuos};
-\node[caja, right=6mm of p] (m) {$\hat\mu_t,\ \hat\Sigma_t$};
-\node[caja, right=6mm of m] (a) {\texttt{getAlphaMV / Log / U}\\$\max_w U(w)$\\$w_i\ge0,\ \sum_i w_i=1$};
-\node[caja, right=6mm of a] (r) {Se observa $r_t$\\riqueza $\times\,(1+w_t^\top r_t)$};
-\draw[flecha] (d) -- (p);
-\draw[flecha] (p) -- (m);
-\draw[flecha] (m) -- (a);
-\draw[flecha] (a) -- node[above, font=\scriptsize] {$w_t$} (r);
-\draw[flecha] (r.south) -- ++(0,-3.5mm) -| node[pos=0.25, below, font=\scriptsize]
-  {se añade $r_t$ a los datos y se pasa al día $t+1$} (d.south);
-\end{tikzpicture}
-\caption{Proceso diario de decisión, idéntico en validación y en el periodo de prueba.}
-\end{figure}
-```
 
 # Predicción de las medias
 
-**Análisis de las series.** Los rendimientos de los cinco activos fluctúan alrededor de cero, sin tendencia ni estacionalidad, y el contraste ADF rechaza la raíz unitaria en todos ellos, por lo que se tratan como estacionarios (sin diferenciar). Difieren sobre todo en escala: X1, X2 y X5 tienen una desviación típica diaria cercana al 1 %, X3 alrededor del 1,4 % y X4 del 5,2 %. El contraste de Ljung–Box rechaza con claridad que las series sean ruido blanco en los cinco activos, por lo que su media condicional puede predecirse a partir del pasado y tiene sentido usar modelos de series temporales en lugar de la media histórica.
-
-**Modelo elegido.** Se ajusta un modelo autorregresivo AR($p$) a cada activo, con órdenes $(1, 1, 3, 1, 1)$, y se reajusta cada día por máxima verosimilitud con todos los datos disponibles. La elección se justifica así:
-
-- La PACF presenta una única barra clara en el retardo 1 para X1, X2, X4 y X5, y en el retardo 2 para X3.
-- Los criterios AIC y BIC eligen un AR(1) para X1, X2, X4 y X5. En X3, AR(2) y AR(3) son casi equivalentes, pero se elige AR(3) porque el AR(2) deja autocorrelación en los residuos.
-- Los residuos de los modelos elegidos no presentan autocorrelación significativa (Ljung–Box).
-- Para X4, el activo más difícil de predecir, se compararon los modelos más frecuentes propuestos por `auto.arima` (ARIMA(1,1,1), (2,0,3) y (0,1,3)) con el AR(1). Sus errores de predicción fueron prácticamente iguales, por lo que se mantuvo el AR(1) por sencillez.
+**Análisis de las series.** Los rendimientos presentan estacionariedad según el contraste ADF y dependencia temporal significativa según Ljung–Box, lo que justifica emplear modelos autorregresivos. A partir de la PACF, los criterios AIC/BIC y el diagnóstico residual, se seleccionaron modelos AR de órdenes (1,1,3,1,1), respectivamente. Para X3 se prefirió AR(3) frente a AR(2) por la autocorrelación residual del segundo. En X4, modelos ARIMA más complejos no mejoraron sustancialmente la predicción, por lo que se mantuvo AR(1).
 
 ```{r tabla-medias}
 tab1 <- data.frame(rbind(
@@ -297,9 +263,7 @@ El AR reduce el error de la media histórica en todos los activos (Tabla 1): ent
 
 # Predicción de la covarianza
 
-La matriz de covarianzas se estima a partir de los **residuos** de los modelos AR, ya que el riesgo relevante para la cartera es la parte del rendimiento que el modelo no es capaz de predecir. Se utilizan los residuos de los **últimos 50 días** (ventana móvil), para que la estimación se adapte a los cambios de volatilidad. Esto es especialmente importante en X4, cuyos residuos al cuadrado muestran rachas de volatilidad (autocorrelación significativa en varios retardos).
-
-En validación se compararon tres alternativas (Tabla 2 y Figura 3): todos los residuos acumulados, la ventana de 50 días y un GARCH(1,1) para la varianza de X4 combinado con las correlaciones de los residuos, valorando tanto la calidad estadística como el efecto en las carteras.
+La matriz de covarianzas se estima mediante los residuos de los modelos AR, utilizando una ventana móvil de 50 días para adaptarse a cambios recientes de volatilidad. Se compararon tres alternativas: covarianza histórica completa, ventana móvil y GARCH(1,1) para X4. Aunque GARCH presenta mejores indicadores de ajuste estadístico, la ventana móvil obtiene una utilidad MV realizada ligeramente superior (4,06 frente a 3,99) y mayor rentabilidad acumulada (124 % frente a 116 %). Por ello, se selecciona la ventana de 50 días, que además evita problemas numéricos asociados al reajuste diario de GARCH. Su principal limitación es la incertidumbre de estimar 15 parámetros con 50 observaciones.
 
 ```{r tabla-cov}
 tab2 <- data.frame(
@@ -326,7 +290,6 @@ leyenda_comun("top", legend = c("|error|", colnames(umb4)), col = c("grey78", co
               lty = c(1, 3, 1, 2), lwd = c(5, 2, 2, 2))
 ```
 
-El GARCH es el que mejor describe el riesgo de X4 (mayor log-verosimilitud y varianza del error estandarizado más cercana a 1), mientras que la covarianza con toda la muestra apenas reacciona cuando la volatilidad de X4 sube al final del periodo. Sin embargo, en las carteras la ventana de 50 días y el GARCH quedan prácticamente empatados en utilidad MV realizada (`r num(1000*tabla_cov[2,"u_mv"])` frente a `r num(1000*tabla_cov[3,"u_mv"])`, muy por encima de `r num(1000*tabla_cov[1,"u_mv"])`), y la ventana da la mayor rentabilidad en el inciso 3. Se elige la **ventana de 50 días** porque se adapta a los cambios de volatilidad de los cinco activos (no solo de X4), no necesita un segundo modelo cuyo ajuste diario da problemas numéricos algunos días y produce carteras iguales o mejores. Su punto débil es que estima 15 parámetros con solo 50 datos, de ahí su menor log-verosimilitud.
 
 # Optimización de las carteras
 
@@ -344,20 +307,14 @@ Se maximiza $U_{Log} = \log(1+m) - \dfrac{30\,v}{2(1+m)^2}$. Ya no es cuadrátic
 
 Este inciso se puntúa por la rentabilidad acumulada realizada, así que buscamos una cartera más agresiva que la de $\gamma=30$, pero sin apostarlo todo a una predicción que puede fallar.
 
-```{=latex}
-\begin{idea}[Utilidad elegida (\texttt{utilidadU})]
-```
-
 $$U(w)=1000\cdot\begin{cases} m - \dfrac{4}{2}\,v - 4\,w_4^2\,\hat\Sigma_{44} & \text{si algún activo tiene } \hat\mu_i>0 \quad\text{(régimen alcista)},\\[6pt] m-\dfrac{25}{2}\,v & \text{si todos tienen } \hat\mu_i\le 0 \quad\text{(régimen bajista)}.\end{cases}$$
 
-```{=latex}
-\end{idea}
-```
 
-- **Aversión al riesgo baja ($\gamma=4$).** Con $\gamma=30$ la penalización por varianza frena la apuesta por el activo con mejor predicción; bajarla deja que mande la media, que es lo que se premia aquí.
+- **Aversión al riesgo baja ($\gamma=4$).** Con $\gamma=30$ la penalización por varianza frena la apuesta por el activo con mejor predicción; bajarla deja que mande la media.
 - **Freno extra a X4 ($\kappa=4$).** X4 es el activo más volátil y peor predicho, y su riesgo está infravalorado (Tabla 1). El término $4\,w_4^2\hat\Sigma_{44}$ hace que su varianza propia cuente el triple que en la parte de media-varianza.
 - **Régimen bajista ($\gamma=25$).** Si ningún activo tiene media prevista positiva no hay nada que ganar apostando, y la cartera se acerca a la de mínima varianza para perder lo menos posible. En validación pasó en `r dias_bajista` de 120 días, así que aquí pesa poco, pero protege si el periodo de prueba es bajista.
-- **No se usa $\gamma=0$:** concentraría siempre todo el capital en un activo, y en validación apenas da más rentabilidad pero sí caídas mayores (Figura 4). El factor 1000 solo reescala el objetivo para que el optimizador trabaje con números razonables, sin cambiar la solución. Como en el inciso 1, el problema es convexo en cada régimen y `solnl` arranca una vez desde los pesos iguales.
+
+No se ha usado **$\gamma=0$** pues concentraría siempre todo el capital en un activo. El factor 1000  reescala el objetivo para que el optimizador trabaje con números razonables, sin cambiar la solución. El problema es convexo en cada régimen y `solnl` arranca una vez desde los pesos iguales. A continuación se muestran los criterios seguidos para ajustar el freno y el gamma.
 
 ```{r fig-rejilla, fig.width=7.2, fig.height=2.15, fig.cap="Validación de \\texttt{utilidadU} para distintos valores de $\\gamma$ y del freno $\\kappa$ sobre X4. El recuadro negro marca la combinación elegida ($\\gamma=4$, $\\kappa=4$)."}
 par(mfrow = c(1, 2), mar = c(3, 3.2, 1.4, 0.4), mgp = c(1.8, 0.4, 0), cex = 0.75)
@@ -377,7 +334,7 @@ pinta_rejilla(mat_ret, colorRampPalette(c("#eef5fd", "#0e3d7e")), "Rentabilidad 
 pinta_rejilla(mat_dd,  colorRampPalette(c("#fff4ec", "#9a3412")), "Caída máxima (%)", 1)
 ```
 
-Con $\gamma$ entre 1 y 6 y un freno moderado, la rentabilidad se mantiene en una meseta alta (en torno al `r pct(celda(mat_ret,4,4),0)`), mientras que a partir de $\gamma=10$ cae rápido, hasta el `r pct(celda(mat_ret,30,4),0)` con $\gamma=30$. El freno sobre X4 no resta rentabilidad y reduce mucho las caídas: con $\gamma=4$, pasar de $\kappa=0$ a $\kappa=4$ baja la caída máxima del `r pct(celda(mat_dd,4,0))` al `r pct(celda(mat_dd,4,4))`; con $\kappa\ge6$ la caída apenas mejora y la rentabilidad baja. Se eligió un punto en mitad de la meseta, no la celda con el máximo exacto, para no ajustar la utilidad a la suerte de estos 120 días.
+Con $\gamma$ entre 1 y 6 y un freno moderado, la rentabilidad se mantiene en una meseta alta (en torno al `r pct(celda(mat_ret,4,4),0)`), mientras que a partir de $\gamma=10$ cae rápido, hasta el `r pct(celda(mat_ret,30,4),0)` con $\gamma=30$. El freno sobre X4 no resta rentabilidad y reduce mucho las caídas: con $\gamma=4$, pasar de $\kappa=0$ a $\kappa=4$ baja la caída máxima del `r pct(celda(mat_dd,4,0))` al `r pct(celda(mat_dd,4,4))`; con $\kappa\ge6$ la caída apenas mejora y la rentabilidad baja. Se eligió un punto en mitad de la meseta, no la celda con el máximo exacto, para evitar el sobreajuste de la utilidad.
 
 ```{r fig-pesos, fig.width=7.2, fig.height=1.85, fig.cap="Pesos diarios de cada cartera en validación (un color por activo)."}
 par(mfrow = c(1, 3), mar = c(2.6, 3, 1.4, 0.3), mgp = c(1.7, 0.4, 0), cex = 0.72,
@@ -390,7 +347,7 @@ for (k in c("MV", "Log", "U")) {
 leyenda_comun("bottom", legend = activos, fill = col_act, border = NA)
 ```
 
-**Pesos obtenidos.** Las tres carteras concentran casi todo el capital en uno o dos activos cada día (número efectivo de activos, $1/\sum_i w_i^2$, de `r num(act_ef["MV"])` en MV y `r num(act_ef["U"])` en U) y van rotando entre X1, X2, X3 y X5 (Figura 5). Las diferencias entre las medias previstas son grandes frente a la penalización por riesgo, así que compensa ir al activo con mejor predicción. X4 casi no recibe peso en MV y Log (`r pct(peso_medio["MV",4])` de media) por su alta varianza; el inciso 3 le da algo más (`r pct(peso_medio["U",4])`) cuando su señal es muy fuerte.
+**Pesos obtenidos.** Las tres carteras concentran casi todo el capital en uno o dos activos cada día (número efectivo de activos, $1/\sum_i w_i^2$, de `r num(act_ef["MV"])` en MV y `r num(act_ef["U"])` en U) y van rotando entre X1, X2, X3 y X5 (Figura 4), con pequeñas contribuciones de X4. Las diferencias entre las medias previstas son grandes frente a la penalización por riesgo, así que compensa ir al activo con mejor predicción. X4 casi no recibe peso en MV y Log (`r pct(peso_medio["MV",4])` de media) por su alta varianza; el inciso 3 le da algo más (`r pct(peso_medio["U",4])`) cuando su señal es muy fuerte.
 
 # Resultados en validación
 
@@ -420,16 +377,19 @@ matplot(0:n_val, caidas, type = "l", lty = lty_est, lwd = 2, col = col_est, las 
 abline(h = 0, lty = 3, col = "grey50")
 ```
 
-Las tres carteras optimizadas ganan con claridad a los pesos iguales, que pierden un `r pct(-resumen["Iguales","rendimiento_acumulado"], 0)` sobre todo por tener siempre un 20 % en X4 mientras caía. MV y Log son casi idénticas (`r pct(resumen["MV","rendimiento_acumulado"],0)` y `r pct(resumen["Log","rendimiento_acumulado"],0)`), con menos volatilidad diaria que los pesos iguales (`r pct(resumen["MV","desviacion"],2)` frente a `r pct(resumen["Iguales","desviacion"],2)`) y una caída máxima de solo el `r pct(resumen["MV","max_drawdown"])`. La cartera del inciso 3 logra la mayor rentabilidad (`r pct(resumen["U","rendimiento_acumulado"],0)`) a cambio de más volatilidad y una caída máxima algo mayor (`r pct(resumen["U","max_drawdown"])`). En los incisos 1 y 2 la nota usa la utilidad con los momentos verdaderos del simulador, que no conocemos: la rentabilidad realizada es solo una aproximación.
+Las tres carteras optimizadas ganan con claridad a los pesos iguales, que pierden un `r pct(-resumen["Iguales","rendimiento_acumulado"], 0)` sobre todo por tener siempre un 20 % en X4 mientras caía. MV y Log son casi idénticas (`r pct(resumen["MV","rendimiento_acumulado"],0)` y `r pct(resumen["Log","rendimiento_acumulado"],0)`), con menos volatilidad diaria que los pesos iguales (`r pct(resumen["MV","desviacion"],2)` frente a `r pct(resumen["Iguales","desviacion"],2)`) y una caída máxima de solo el `r pct(resumen["MV","max_drawdown"])`. La cartera del inciso 3 logra la mayor rentabilidad (`r pct(resumen["U","rendimiento_acumulado"],0)`) a cambio de más volatilidad y una caída máxima algo mayor (`r pct(resumen["U","max_drawdown"])`). 
 
 # Conclusiones
 
 La dependencia temporal de las series permite predecir las medias mejor que la media histórica (hasta un `r pct(max(mejora),0)` menos de error), y esa información es la que mueve las carteras: cada día se concentra el capital en el activo más prometedor y se evita X4. Las carteras optimizadas tienen menos riesgo que el reparto a partes iguales y, en validación, multiplican la riqueza en lugar de perderla. En el inciso 3, una aversión al riesgo baja con un freno sobre X4 da más rentabilidad sin disparar las caídas.
 
-```{=latex}
-\begin{cuidado}[Limitaciones y mejoras]
-```
-X4 es difícil de predecir y su riesgo se infravalora; la covarianza con 50 días es ruidosa, y con solo 120 días de validación los parámetros del inciso 3 pueden no ser los mejores en la prueba. Mejoras posibles: GARCH para X4 dentro de la ventana móvil, encoger las medias predichas hacia la media histórica para concentrar menos, o un modelo VAR que aproveche la relación entre activos.
-```{=latex}
-\end{cuidado}
-```
+Algunas limitaciones y posibles mejoras son: 
+
+- X4 es difícil de predecir y su riesgo se infravalora.
+
+- La covarianza con 50 días es ruidosa, y con solo 120 días de validación los parámetros del inciso 3 pueden no ser los mejores en la prueba. 
+
+- Podría optarse por usar un GARCH para X4 dentro de la ventana móvil.
+
+- No se optó por usar VAR para la predicción de la rentabilidad de los activos, aprovechando que da directamente la covarianza, pues al calcularse la correlación entre los activos esta no era apenas significativa, únicamente destacando que X4 actuaba de forma inversa al resto, lo que ha condicionado el diseño posterior de utilidad. 
+
