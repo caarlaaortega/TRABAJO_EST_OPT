@@ -21,48 +21,82 @@ getPred <- function(X_train, X_test_past = NULL){
   # AR(1) por máxima verosimilitud (X1, X2, X4 y X5), con respaldo por
   # mínimos cuadrados si no converge:
   ar1 <- function(x) {
+    # Primer intento de ajuste: AR(1) mediante Máxima Verosimilitud (ML)
     fit <- tryCatch(suppressWarnings(arima(x, order = c(1, 0, 0), method = "ML")),
                     error = function(e) NULL)
+    # Tras el ajuste, se predice el siguiente rendimiento (media) y se calculan
+    # los residuos
     if (!is.null(fit))
       return(list(mu  = as.numeric(predict(fit, n.ahead = 1)$pred[1]),
                   res = as.numeric(residuals(fit))))
+    # Si ARIMA produce un error, ejecutamos el AR(1) medante mínimos cuadrados
+    # ordinarios (OLS), calculamos el rendimiento el dia siguiente y los residuos
     f <- lm.fit(cbind(1, x[-length(x)]), x[-1])
     list(mu = sum(f$coefficients * c(1, x[length(x)])), res = c(0, f$residuals))
   }
   
   # AR(1) con cambio de régimen de dos estados (X3), estimado por el algoritmo EM
   ms_ar1 <- function(x, iter = 100, tol = 1e-7) {
+    # --- PREPARACIÓN DE LOS DATOS DEL MODELO MS-AR ---
     m <- length(x); y <- x[-1]; Z <- cbind(1, x[-m]); N <- length(y)
-    e <- lm.fit(Z, y)$residuals
+    
+    # --- INICIALIZACIÓN DE LOS RÉGIMENES ---
+    e <- lm.fit(Z, y)$residuals # Ajustamos un AR(1) ordinario y se obtienen los 
+                                # residuos
+    # Calculamos la media móvil de los residuos al cuadrado usando una ventana de 
+    # diez observaciones para aproximar la volatilidad local
     vol <- as.numeric(stats::filter(e^2, rep(1/10, 10), sides = 2))
-    vol[is.na(vol)] <- mean(e^2)
+    vol[is.na(vol)] <- mean(e^2) # sustitución de los valores faltantes por la media
+                                  # de los residuos al cuadrado
+    # asigmación de probabilidades iniciales de pertenencia a los dos régimenes
     g <- cbind(vol <= median(vol), vol > median(vol)) * 0.8 + 0.1  # inicio fijo
-    P <- matrix(c(.95, .05, .05, .95), 2, byrow = TRUE)
+    P <- matrix(c(.95, .05, .05, .95), 2, byrow = TRUE) # MATRIZ DE TRANSICIÓN
+                                                        # DE MARKOV con las probabilidades
+                                                        # de pertenecer a cada régimen
+                                                        # y de transitar entre ellos
     ll_ant <- -Inf
+    
+    # --- ALGORITMO EM ---
     for (it in seq_len(iter)) {
+      # Estimación de los coeficientes autorregresivos  mediante mínimos
+      # cuadrados pondervados
       B <- sapply(1:2, function(k)
         solve(crossprod(Z * g[, k], Z) + diag(1e-10, 2), crossprod(Z * g[, k], y)))
+      
+      # Estimación de las varianzas por régimen
       v <- sapply(1:2, function(k)
         max(sum(g[, k] * (y - Z %*% B[, k])^2) / sum(g[, k]), 0.05 * var(y)))
+      
+      # Cálculo de las densidades gaussianas bajo cada régimen
       D <- sapply(1:2, function(k) dnorm(y, Z %*% B[, k], sqrt(v[k]))) + 1e-300
+      
+      # Filtro de Hamilton para la estimación de probabilidades de régimen
       f <- pr <- matrix(0, N, 2); a <- c(.5, .5)
       for (t in 1:N) {                       # filtro de Hamilton
         pr[t, ] <- a; u <- a * D[t, ]; f[t, ] <- u / sum(u)
-        a <- as.numeric(f[t, ] %*% P)
+        a <- as.numeric(f[t, ] %*% P) # predicción del sigiente régimen con las 
+                                      # probabilidades calculadas
       }
+      
+      # Cálculo de la log-verosimilitud
       ll <- sum(log(rowSums(pr * D)))
       if (abs(ll - ll_ant) < tol) break
       ll_ant <- ll
+      
       sm <- f; xi <- matrix(0, 2, 2)         # suavizado de Kim
       for (t in (N - 1):1) {
         J <- f[t, ] * P / matrix(pr[t + 1, ], 2, 2, byrow = TRUE)
         J <- J * matrix(sm[t + 1, ], 2, 2, byrow = TRUE)
         sm[t, ] <- rowSums(J); xi <- xi + J
       }
+      
+      # --- ACTUAIZACIÓN DE LAS PROBABILIDADES Y MATRIZ DE TRANSICIÓN ---
       g <- sm
       P <- pmin(pmax(xi / rowSums(xi), .01), .99); P <- P / rowSums(P)
     }
-    prox <- as.numeric(f[N, ] %*% P)         # probabilidad de cada régimen mañana
+    
+    # Predicción del rendimiento de X3 tras estimar el modelo
+    prox <- as.numeric(f[N, ] %*% P)  # probabilidad de cada régimen mañana
     list(mu  = sum(prox * as.numeric(c(1, x[m]) %*% B)),
          res = c(0, y - rowSums(pr * (Z %*% B))))
   }
@@ -82,11 +116,17 @@ getPred <- function(X_train, X_test_past = NULL){
   
   # Covarianza: correlación de toda la muestra de residuos y volatilidad EWMA
   # (lambda = 0.94) para X4:
-  sds <- apply(residuos, 2, sd)
+  sds <- apply(residuos, 2, sd) # Estimación de las desviaciones típicas
+  
+  # EWMA - estimación de la volatilidad de X4
   pesos <- 0.94^((nrow(residuos) - 1):0)
   sds[4] <- sqrt(sum(pesos * residuos[, 4]^2) / sum(pesos))
+  
+  # Construcción de la matriz de covarianzas
   Sigma_hat <- diag(sds) %*% cor(residuos) %*% diag(sds)
-  Sigma_hat <- (Sigma_hat + t(Sigma_hat)) / 2
+  Sigma_hat <- (Sigma_hat + t(Sigma_hat)) / 2 # simetrización
+  
+  # Preparación de las salidas
   names(mu_hat) <- activos
   dimnames(Sigma_hat) <- list(activos, activos)
   
@@ -98,6 +138,7 @@ getPred <- function(X_train, X_test_past = NULL){
 #' @param mu Vector de cinco medias previstas.
 #' @param Sigma Matriz de covarianzas prevista de 5 × 5.
 #' @return Vector de cinco pesos iguales, en el orden de mu.
+#' 
 getAlphaMV <- function(mu, Sigma) {
   # Función objetivo (maximizar Umv = minimizar -Umv)
   objective <- function(a) -Umv(a, mu, Sigma)
