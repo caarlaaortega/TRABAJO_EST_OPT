@@ -52,7 +52,7 @@ knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
 # Funciones del equipo: las mismas que se entregan, para que el informe
 # describa exactamente lo que hace el código.
 source("eval_funcs.R")          # Umv, Ulog, getPred_ts, getAlpha_ts, métricas
-source("funciones_dummy_v2.R")  # getPred, getAlphaMV, getAlphaLog, utilidadU, getAlphaU
+source("funciones_dummy_v3.R")  # getPred, getAlphaMV, getAlphaLog, utilidadU, getAlphaU
 library(fGarch)                 # solo para comparar con el GARCH en X4
 
 datos      <- read.csv("stock_returns_train.csv")
@@ -91,7 +91,7 @@ leyenda_comun <- function(posicion, ...) {
 }
 
 # Las celdas pesadas se guardan en caché y se recalculan si cambia el código
-huella <- tools::md5sum(c("funciones_dummy_v2.R", "eval_funcs.R"))
+huella <- tools::md5sum(c("funciones_dummy_v3.R", "eval_funcs.R"))
 ```
 
 ```{r prediccion, cache=TRUE, cache.extra=huella}
@@ -318,9 +318,17 @@ La EWMA es la que mejor describe el riesgo de X4: tiene la mayor log-verosimilit
 
 Cada día se maximiza $U(w)$ sujeto a $\sum_i w_i = 1$ y $w_i\ge0$, con $m = w^\top\hat\mu$ y $v = w^\top\hat\Sigma w$, usando `solnl` (paquete `NlcOptim`, programación cuadrática secuencial). Al terminar, los negativos minúsculos por redondeo se ponen a cero y se renormaliza.
 
-**Incisos 1 y 2.** Se maximizan $U_{MV} = m - \frac{30}{2}v$ y $U_{Log} = \log(1+m) - \frac{30\,v}{2(1+m)^2}$. La primera es cóncava y tiene un único óptimo; la segunda no tiene por qué serlo. En ambas, `solnl` se lanza desde 6 puntos (pesos iguales y el 100 % en cada activo), con el objetivo multiplicado por 1000 y tolerancias de $10^{-10}$ para que no se detenga antes del óptimo, y se elige la cartera de mayor utilidad. Como $\log(1+m)\approx m$ y $(1+m)^2\approx 1$ para rendimientos diarios, ambas carteras son casi iguales: sus pesos nunca difieren en más de `r num(100*dif_mv_log, 1)` puntos porcentuales.
+## Inciso 1: media-varianza
 
-**Inciso 3.** Se puntúa por la rentabilidad acumulada, así que buscamos una cartera más agresiva que la de $\gamma=30$, pero sin apostarlo todo a una predicción que puede fallar:
+Se maximiza $U_{MV} = m - \frac{30}{2}v$. El objetivo es cuadrático y cóncavo y las restricciones son lineales, así que el problema es convexo y tiene un único óptimo: cualquier método local llega a él. Por eso basta con arrancar `solnl` una vez, desde los pesos iguales.
+
+## Inciso 2: logarítmica penalizada
+
+Se maximiza $U_{Log} = \log(1+m) - \dfrac{30\,v}{2(1+m)^2}$. Ya no es cuadrática ni está garantizado que sea cóncava, así que, por prudencia, `solnl` se lanza desde 11 puntos de partida (pesos iguales, un 70 % en cada activo y el 100 % en cada activo), se descartan las ejecuciones que fallan y se elige la cartera de mayor $U_{Log}$. Como los rendimientos diarios son pequeños, $\log(1+m)\approx m$ y $(1+m)^2\approx 1$, y esta utilidad es casi igual a la media-varianza: en validación, los pesos de ambas carteras nunca difieren en más de `r num(100*dif_mv_log, 1)` puntos porcentuales.
+
+## Inciso 3: rentabilidad
+
+Este inciso se puntúa por la rentabilidad acumulada, así que buscamos una cartera más agresiva que la de $\gamma=30$, pero sin apostarlo todo a una predicción que puede fallar:
 $$U(w)=1000\left(m - \frac{\gamma}{2}\,v - 2\,w_4^2\,\hat\Sigma_{44}\right),\qquad \gamma = 6-\frac{5\,z^2}{1+z^2},\qquad z=\frac15\sum_{i=1}^5\max\!\left(\frac{\hat\mu_i}{\hat\sigma_i},\,0\right).$$
 
 - **Aversión al riesgo adaptativa.** $z$ es un cociente señal/ruido medio de las predicciones positivas. Sin señal ($z=0$), $\gamma=6$; cuanto más clara es la señal, más baja $\gamma$ hacia 1, y la cartera apuesta más fuerte. En validación, $\gamma$ varió entre `r num(min(gamma_t))` y `r num(max(gamma_t))`, con una media de `r num(mean(gamma_t))`: la mayoría de días la señal es débil y $\gamma$ se queda cerca de 6, y solo baja con predicciones claras. Si todas las medias previstas son negativas (`r dias_bajista` de 120 días), se usa la máxima prudencia.
